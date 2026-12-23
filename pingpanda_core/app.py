@@ -229,6 +229,7 @@ class PingPanda:
         self.discord_avatar_url = self.config.get("discord_avatar_url")
         self.notification_retry_attempts = max(1, get_int("notification_retry_attempts", 3))
         self.notification_retry_backoff = max(0.0, get_float("notification_retry_backoff_seconds", 1.0))
+        self.alert_repeat_interval = max(0.0, get_float("alert_repeat_interval_seconds", 0.0))
 
         self.enable_prometheus = get_bool("enable_prometheus", False)
         self.prometheus_port = get_int("prometheus_port", 9090)
@@ -376,6 +377,7 @@ class PingPanda:
             slack_icon_emoji=self.slack_icon_emoji,
             discord_username=self.discord_username,
             discord_avatar_url=self.discord_avatar_url,
+            alert_repeat_interval=self.alert_repeat_interval,
         )
         self.notifier = NotificationManager(self.logger, self.persistence, notification_settings)
 
@@ -424,13 +426,21 @@ class PingPanda:
             instance.run for instance in self._check_instances.values()
         ]
 
-    async def send_notification(self, message: str, status: str, check_type: str, target: str) -> None:
+    async def send_notification(
+        self,
+        message: str,
+        status: str,
+        check_type: str,
+        target: str,
+        bypass_threshold: bool = False,
+    ) -> None:
         await self.notifier.notify(
             message,
             status=status,
             check_type=check_type,
             target=target,
             session=self.http_session,
+            bypass_threshold=bypass_threshold,
         )
 
     def _log_filter_notice(self, key: str, message: str, level: int = logging.INFO) -> None:
