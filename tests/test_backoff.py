@@ -1,5 +1,7 @@
 """Tests for adaptive backoff and circuit breaker functionality."""
 
+import logging
+
 from pingpanda_core.backoff import FailureTracker
 
 
@@ -175,3 +177,30 @@ def test_backoff_immune_to_wall_clock_jumps(monkeypatch):
 
     clock.advance(10.0)
     assert tracker.should_check("target") is True
+
+
+def test_circuit_breaker_logs_transitions(caplog):
+    clock = FakeClock()
+    logger_name = "pingpanda.tests.backoff"
+    logger = logging.getLogger(logger_name)
+    tracker = FailureTracker(
+        enable_backoff=True,
+        min_backoff_seconds=10.0,
+        circuit_threshold=2,
+        circuit_cooldown_seconds=60.0,
+        clock=clock,
+        logger=logger,
+    )
+
+    with caplog.at_level(logging.INFO, logger=logger_name):
+        tracker.record_result("ping:1.1.1.1", False)
+        clock.advance(10.0)
+        tracker.record_result("ping:1.1.1.1", False)
+        clock.advance(60.0)
+        assert tracker.should_check("ping:1.1.1.1") is True
+        tracker.record_result("ping:1.1.1.1", True)
+
+    levels_and_msgs = [(r.levelno, r.getMessage()) for r in caplog.records]
+    assert any(lvl == logging.WARNING and "Circuit opened for ping:1.1.1.1" in msg for lvl, msg in levels_and_msgs)
+    assert any(lvl == logging.INFO and "Circuit half-open for ping:1.1.1.1" in msg for lvl, msg in levels_and_msgs)
+    assert any(lvl == logging.INFO and "Backoff reset for ping:1.1.1.1" in msg for lvl, msg in levels_and_msgs)

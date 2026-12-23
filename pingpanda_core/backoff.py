@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -103,6 +104,7 @@ class FailureTracker:
         circuit_threshold: int = 5,
         circuit_cooldown_seconds: float = 60.0,
         clock: Callable[[], float] = time.monotonic,
+        logger: Optional[logging.Logger] = None,
     ):
         self.enable_backoff = enable_backoff
         self.min_backoff = min_backoff_seconds
@@ -110,6 +112,7 @@ class FailureTracker:
         self.circuit_threshold = circuit_threshold
         self.circuit_cooldown = circuit_cooldown_seconds
         self._clock = clock
+        self._logger = logger
         self._targets: Dict[str, TargetState] = {}
 
     def should_check(self, target: str) -> bool:
@@ -122,12 +125,20 @@ class FailureTracker:
             return True
 
         state = self._targets[target]
-        return state.should_check(
+        was_open = state.is_circuit_open
+        allowed = state.should_check(
             current_mono=self._clock(),
             min_backoff=self.min_backoff,
             max_backoff=self.max_backoff,
             circuit_cooldown=self.circuit_cooldown,
         )
+        if was_open and not state.is_circuit_open and self._logger:
+            self._logger.info(
+                "Circuit half-open for %s after %.0fs cooldown; probing target",
+                target,
+                self.circuit_cooldown,
+            )
+        return allowed
 
     def record_result(self, target: str, success: bool) -> None:
         """Record the result of a check."""
@@ -142,9 +153,25 @@ class FailureTracker:
 
         state = self._targets[target]
         if success:
+            prev_failures = state.consecutive_failures
+            was_open = state.is_circuit_open
             state.record_success(current_wall, current_mono)
+            if (prev_failures > 0 or was_open) and self._logger:
+                self._logger.info(
+                    "Backoff reset for %s after recovery (previously %d consecutive failures)",
+                    target,
+                    prev_failures,
+                )
         else:
+            was_open = state.is_circuit_open
             state.record_failure(current_wall, current_mono, self.circuit_threshold)
+            if not was_open and state.is_circuit_open and self._logger:
+                self._logger.warning(
+                    "Circuit opened for %s after %d consecutive failures (cooldown: %.0fs)",
+                    target,
+                    state.consecutive_failures,
+                    self.circuit_cooldown,
+                )
 
     def get_state(self, target: str) -> Optional[Dict[str, Any]]:
         """Get the current state of a target for debugging/monitoring."""

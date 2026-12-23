@@ -486,6 +486,7 @@ class PingPanda:
             max_backoff_seconds=self.backoff_max_seconds,
             circuit_threshold=self.circuit_breaker_threshold,
             circuit_cooldown_seconds=self.circuit_breaker_cooldown,
+            logger=self.logger,
         )
 
         self._check_deps = CheckDependencies(app=self, stats=self.stats_manager)
