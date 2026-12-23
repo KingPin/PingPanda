@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import time
 import random
 import asyncio
@@ -94,6 +95,8 @@ class PingPanda:
         # Async resources
         self.http_session: Optional[aiohttp.ClientSession] = None
         self.dns_resolver: Optional[aiodns.DNSResolver] = None
+        self._stop_event: Optional[asyncio.Event] = None
+        self._last_stats_save: float = time.monotonic()
 
     @staticmethod
     def _safe_path(base_dir: str, requested: str) -> str:
@@ -494,6 +497,16 @@ class PingPanda:
             self.stats_manager.output_summary()
             self.last_summary_time = now
 
+    def _maybe_save_stats(self) -> None:
+        if not self.stats_manager or not self.persist_stats:
+            return
+
+        save_interval = self.summary_interval if self.summary_interval > 0 else 60
+        now = time.monotonic()
+        if (now - self._last_stats_save) >= save_interval:
+            self.stats_manager.save()
+            self._last_stats_save = now
+
     def output_status_summary(self) -> None:
         # Always print startup information directly so it's visible regardless
         # of LOG_LEVEL. Use print() for the banner; subsequent details use logger.
@@ -558,10 +571,21 @@ class PingPanda:
         # Initialize async resources
         self.http_session = aiohttp.ClientSession()
         self.dns_resolver = aiodns.DNSResolver()
+        self._stop_event = asyncio.Event()
+        self._last_stats_save = time.monotonic()
+
+        loop = asyncio.get_running_loop()
+        registered_signals: List[signal.Signals] = []
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, self._stop_event.set)
+                registered_signals.append(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
 
         try:
-            while True:
-                loop_start = time.time()
+            while not self._stop_event.is_set():
+                loop_start = time.monotonic()
                 self._filter_log_tracker.clear()
 
                 if self._check_jobs:
@@ -574,25 +598,37 @@ class PingPanda:
                             self.logger.error("Check job raised an unexpected exception: %r", result)
 
                 self._maybe_output_summary()
+                self._maybe_save_stats()
 
-                elapsed = time.time() - loop_start
+                if self._stop_event.is_set():
+                    break
+
+                elapsed = time.monotonic() - loop_start
                 remaining = max(0.0, self.interval - elapsed)
-                
+
                 # Add symmetric jitter (±jitter_seconds/2) so the effective
                 # interval is centred on the configured value, not always longer.
                 jitter = random.uniform(-self.jitter_seconds / 2, self.jitter_seconds / 2)
                 sleep_time = max(0.0, remaining + jitter)
-                
+
                 if self.verbose:
                     self.logger.debug("Sleeping for %.2fs (interval: %ss, jitter: %.2fs)", sleep_time, self.interval, jitter)
-                
-                await asyncio.sleep(sleep_time)
+
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_time)
+                except asyncio.TimeoutError:
+                    pass
         except asyncio.CancelledError:
             self.logger.info("Main loop cancelled")
             raise
         except KeyboardInterrupt:
             self.logger.info("Shutting down gracefully...")
         finally:
+            for sig in registered_signals:
+                try:
+                    loop.remove_signal_handler(sig)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
             await self._cleanup()
 
     async def _cleanup(self) -> None:
