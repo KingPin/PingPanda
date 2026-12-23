@@ -154,6 +154,7 @@ class BaseCheck(ABC):
                 status="error",
                 check_type="Flapping",
                 target=target,
+                bypass_threshold=True,
             )
         elif result.flapping_changed and not result.is_flapping:
             await self.ctx.send_notification(
@@ -161,6 +162,7 @@ class BaseCheck(ABC):
                 status="ok",
                 check_type="Flapping",
                 target=target,
+                bypass_threshold=True,
             )
         elif result.status_changed and success and not result.is_flapping:
             ts = self.stats.target_stats.get(key)
