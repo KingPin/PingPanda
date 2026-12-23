@@ -35,7 +35,7 @@ async def test_notification_threshold_and_recovery(monkeypatch, tmp_path):
 
     sent_statuses = []
 
-    async def fake_slack(title, message, status, session=None):
+    async def fake_slack(title, message, status, session=None, **kwargs):
         sent_statuses.append(status)
         return True
 
@@ -64,7 +64,7 @@ async def test_outage_alerts_deduplicated_until_recovery(monkeypatch, tmp_path):
     manager, _ = _make_manager(tmp_path, alert_threshold=2, alert_repeat_interval=0.0)
     sent = []
 
-    async def fake_slack(title, message, status, session=None):
+    async def fake_slack(title, message, status, session=None, **kwargs):
         sent.append(status)
         return True
 
@@ -86,7 +86,7 @@ async def test_outage_alert_repeat_interval(monkeypatch, tmp_path):
     manager, _ = _make_manager(tmp_path, alert_threshold=2, alert_repeat_interval=60.0)
     sent = []
 
-    async def fake_slack(title, message, status, session=None):
+    async def fake_slack(title, message, status, session=None, **kwargs):
         sent.append((now[0], status))
         return True
 
@@ -110,7 +110,7 @@ async def test_warning_deduplicated_and_clears_silently_on_ok(monkeypatch, tmp_p
     manager, _ = _make_manager(tmp_path, alert_threshold=3, alert_repeat_interval=0.0)
     sent = []
 
-    async def fake_slack(title, message, status, session=None):
+    async def fake_slack(title, message, status, session=None, **kwargs):
         sent.append(status)
         return True
 
@@ -133,7 +133,7 @@ async def test_bypass_threshold_delivers_immediately(monkeypatch, tmp_path):
     manager, _ = _make_manager(tmp_path, alert_threshold=3)
     sent = []
 
-    async def fake_slack(title, message, status, session=None):
+    async def fake_slack(title, message, status, session=None, **kwargs):
         sent.append(status)
         return True
 
@@ -205,3 +205,75 @@ async def test_teams_auto_detects_workflow_and_legacy_urls(monkeypatch, tmp_path
     legacy_payload = captured[1][1]
     assert legacy_payload["@type"] == "MessageCard"
     assert legacy_payload["themeColor"] == "FF0000"
+
+
+@pytest.mark.asyncio
+async def test_recovery_notification_includes_label_downtime_and_timezone(monkeypatch, tmp_path):
+    now = [1000.0]
+    monkeypatch.setattr("pingpanda_core.notifications.time.monotonic", lambda: now[0])
+
+    manager, _ = _make_manager(tmp_path, alert_threshold=1)
+    captured = []
+
+    async def fake_slack(title, message, status, session=None, **kwargs):
+        captured.append((title, status, kwargs))
+        return True
+
+    monkeypatch.setattr(manager, "_send_slack", fake_slack)
+
+    await manager.notify("unreachable", "error", "Ping", "1.1.1.1")
+    now[0] = 1125.0
+    await manager.notify("Ping ok", "ok", "Ping", "1.1.1.1")
+
+    assert len(captured) == 2
+    rec_title, rec_status, rec_kwargs = captured[1]
+    assert rec_status == "ok"
+    assert "RECOVERED" in rec_title
+    fields = dict(rec_kwargs["fields"])
+    assert fields["Status"] == "RECOVERED"
+    assert fields["Downtime"] == "2m 5s"
+    # Time field includes a timezone token after HH:MM:SS (e.g. EST or UTC)
+    assert len(fields["Time"].split()) >= 3
+
+
+@pytest.mark.asyncio
+async def test_native_card_layouts_and_asterisk_preservation(monkeypatch, tmp_path):
+    workflow_url = "https://prod-01.westus.logic.azure.com/workflows/abc/triggers/manual/paths/invoke"
+    manager, _ = _make_manager(
+        tmp_path,
+        alert_threshold=1,
+        slack_webhook_url="https://hooks.slack.test/example",
+        teams_webhook_url=workflow_url,
+        discord_webhook_url="https://discord.test/api/webhooks/123/abc",
+    )
+    posted = {}
+
+    async def fake_post(url, payload, service, headers=None, session=None):
+        posted[service] = payload
+        return True
+
+    monkeypatch.setattr(manager, "_post_with_retries", fake_post)
+
+    raw_msg = "Match failed for *.example.com"
+    ok = await manager.notify(raw_msg, "error", "SSL", "*.example.com")
+    assert ok is True
+
+    # Slack attachment has structured fields + unmangled message + color
+    slack_att = posted["Slack"]["attachments"][0]
+    assert slack_att["color"] == "danger"
+    assert slack_att["text"] == raw_msg
+    assert any(f["title"] == "Target" and f["value"] == "*.example.com" for f in slack_att["fields"])
+
+    # Teams Adaptive Card has FactSet + unmangled TextBlock
+    teams_body = posted["Microsoft Teams"]["attachments"][0]["content"]["body"]
+    fact_sets = [b for b in teams_body if b["type"] == "FactSet"]
+    assert len(fact_sets) == 1
+    assert any(b.get("text") == raw_msg for b in teams_body)
+
+    # Discord embed has inline fields, footer, timestamp, and unmangled description
+    discord_embed = posted["Discord"]["embeds"][0]
+    assert discord_embed["description"] == raw_msg
+    assert discord_embed["footer"] == {"text": "PingPanda"}
+    assert "timestamp" in discord_embed
+    assert all(f["inline"] is True for f in discord_embed["fields"])
+    assert any(f["name"] == "Target" and f["value"] == "*.example.com" for f in discord_embed["fields"])

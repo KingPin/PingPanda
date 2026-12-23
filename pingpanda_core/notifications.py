@@ -7,8 +7,8 @@ import logging
 import socket
 import time
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any, Dict, Optional, Set
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import aiohttp
@@ -21,6 +21,7 @@ from tenacity import (
 )
 
 from .persistence import PersistenceManager
+from .stats import format_duration
 
 
 @dataclass
@@ -62,6 +63,7 @@ class NotificationManager:
         }
         now = time.monotonic()
         self._last_alert_time: Dict[str, float] = {k: now for k in self._alerted_keys}
+        self._outage_started_at: Dict[str, float] = {k: now for k in self._alerted_keys}
         self._warned_keys: Set[str] = set()
         self._last_warning_time: Dict[str, float] = {}
         self._hostname = socket.gethostname()
@@ -81,9 +83,14 @@ class NotificationManager:
             and not bypass_threshold
             and self._was_alerted(status_key)
         )
+        started_at = self._outage_started_at.get(status_key) if is_recovery else None
 
         if not bypass_threshold and not self._should_notify(check_type, target, status):
             return False
+
+        downtime_seconds: Optional[float] = None
+        if is_recovery and started_at is not None:
+            downtime_seconds = max(0.0, time.monotonic() - started_at)
 
         if is_recovery:
             self.logger.info(
@@ -91,7 +98,9 @@ class NotificationManager:
             )
 
         hostname = self._hostname
-        formatted_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_dt = datetime.now().astimezone()
+        formatted_time = now_dt.strftime("%Y-%m-%d %H:%M:%S %Z").strip()
+        timestamp_iso = now_dt.astimezone(timezone.utc).isoformat()
         if status == "ok":
             emoji = "✅"
         elif status == "warning":
@@ -99,26 +108,69 @@ class NotificationManager:
         else:
             emoji = "🔴"
 
-        title = f"PingPanda: {emoji} {check_type} check for {target}"
-        formatted_message = (
-            f"*Host:* {hostname}\n"
-            f"*Time:* {formatted_time}\n"
-            f"*Status:* {status}\n"
-            f"*Message:* {message}"
+        display_status = "RECOVERED" if is_recovery else status.upper()
+        title = (
+            f"PingPanda: {emoji} RECOVERED — {check_type} check for {target}"
+            if is_recovery
+            else f"PingPanda: {emoji} {check_type} check for {target}"
         )
+
+        fields: List[Tuple[str, str]] = [
+            ("Host", hostname),
+            ("Check", check_type),
+            ("Target", target),
+            ("Status", display_status),
+            ("Time", formatted_time),
+        ]
+        if is_recovery and downtime_seconds is not None:
+            fields.append(("Downtime", format_duration(downtime_seconds)))
+
+        lines = [f"*{k}:* {v}" for k, v in fields]
+        lines.append(f"*Message:* {message}")
+        formatted_message = "\n".join(lines)
 
         tasks = []
         channels = []
         if self.settings.slack_webhook_url:
-            tasks.append(self._send_slack(title, formatted_message, status, session))
+            tasks.append(
+                self._send_slack(
+                    title,
+                    formatted_message,
+                    status,
+                    session,
+                    fields=fields,
+                    detail_message=message,
+                    timestamp_iso=timestamp_iso,
+                )
+            )
             channels.append("Slack")
 
         if self.settings.teams_webhook_url:
-            tasks.append(self._send_teams(title, formatted_message, status, session))
+            tasks.append(
+                self._send_teams(
+                    title,
+                    formatted_message,
+                    status,
+                    session,
+                    fields=fields,
+                    detail_message=message,
+                    timestamp_iso=timestamp_iso,
+                )
+            )
             channels.append("Teams")
 
         if self.settings.discord_webhook_url:
-            tasks.append(self._send_discord(title, formatted_message, status, session))
+            tasks.append(
+                self._send_discord(
+                    title,
+                    formatted_message,
+                    status,
+                    session,
+                    fields=fields,
+                    detail_message=message,
+                    timestamp_iso=timestamp_iso,
+                )
+            )
             channels.append("Discord")
 
         if not tasks:
@@ -161,6 +213,7 @@ class NotificationManager:
             if status_key not in self._alerted_keys:
                 self._alerted_keys.add(status_key)
                 self._last_alert_time[status_key] = now
+                self._outage_started_at[status_key] = now
                 return True
 
             if (
@@ -177,6 +230,7 @@ class NotificationManager:
             self._failure_counts[status_key] = 0
             self._alerted_keys.discard(status_key)
             self._last_alert_time.pop(status_key, None)
+            self._outage_started_at.pop(status_key, None)
             self.persistence.clear_status(status_key)
 
             now = time.monotonic()
@@ -201,6 +255,7 @@ class NotificationManager:
             self._failure_counts[status_key] = 0
             self._alerted_keys.discard(status_key)
             self._last_alert_time.pop(status_key, None)
+            self._outage_started_at.pop(status_key, None)
             self._warned_keys.discard(status_key)
             self._last_warning_time.pop(status_key, None)
             self.persistence.clear_status(status_key)
@@ -214,6 +269,10 @@ class NotificationManager:
         message: str,
         status: str,
         session: Optional[aiohttp.ClientSession] = None,
+        *,
+        fields: Optional[List[Tuple[str, str]]] = None,
+        detail_message: Optional[str] = None,
+        timestamp_iso: Optional[str] = None,
     ) -> bool:
         if status == "ok":
             color = "good"
@@ -221,16 +280,19 @@ class NotificationManager:
             color = "warning"
         else:
             color = "danger"
+        attachment: Dict[str, Any] = {
+            "color": color,
+            "text": (detail_message if detail_message is not None else message) if fields else message,
+            "footer": "PingPanda",
+            "ts": int(datetime.now().timestamp()),
+        }
+        if fields:
+            attachment["fields"] = [
+                {"title": k, "value": v, "short": True} for k, v in fields
+            ]
         payload: Dict[str, Any] = {
             "text": title,
-            "attachments": [
-                {
-                    "color": color,
-                    "text": message,
-                    "footer": "PingPanda",
-                    "ts": int(datetime.now().timestamp()),
-                }
-            ],
+            "attachments": [attachment],
         }
 
         if self.settings.slack_channel:
@@ -265,8 +327,11 @@ class NotificationManager:
         message: str,
         status: str,
         session: Optional[aiohttp.ClientSession] = None,
+        *,
+        fields: Optional[List[Tuple[str, str]]] = None,
+        detail_message: Optional[str] = None,
+        timestamp_iso: Optional[str] = None,
     ) -> bool:
-        plain_message = message.replace("*", "")
         if self._is_teams_workflow_url(self.settings.teams_webhook_url):
             if status == "ok":
                 text_color = "Good"
@@ -274,6 +339,38 @@ class NotificationManager:
                 text_color = "Warning"
             else:
                 text_color = "Attention"
+            body: List[Dict[str, Any]] = [
+                {
+                    "type": "TextBlock",
+                    "text": title,
+                    "weight": "Bolder",
+                    "size": "Medium",
+                    "color": text_color,
+                    "wrap": True,
+                }
+            ]
+            if fields:
+                body.append(
+                    {
+                        "type": "FactSet",
+                        "facts": [{"title": k, "value": v} for k, v in fields],
+                    }
+                )
+                body.append(
+                    {
+                        "type": "TextBlock",
+                        "text": detail_message if detail_message is not None else message,
+                        "wrap": True,
+                    }
+                )
+            else:
+                body.append(
+                    {
+                        "type": "TextBlock",
+                        "text": message.replace("*", ""),
+                        "wrap": True,
+                    }
+                )
             payload: Dict[str, Any] = {
                 "type": "message",
                 "attachments": [
@@ -283,21 +380,7 @@ class NotificationManager:
                             "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
                             "type": "AdaptiveCard",
                             "version": "1.4",
-                            "body": [
-                                {
-                                    "type": "TextBlock",
-                                    "text": title,
-                                    "weight": "Bolder",
-                                    "size": "Medium",
-                                    "color": text_color,
-                                    "wrap": True,
-                                },
-                                {
-                                    "type": "TextBlock",
-                                    "text": plain_message,
-                                    "wrap": True,
-                                },
-                            ],
+                            "body": body,
                         },
                     }
                 ],
@@ -309,14 +392,26 @@ class NotificationManager:
                 color = "FFA500"
             else:
                 color = "FF0000"
+            text_body = (
+                (detail_message if detail_message is not None else message)
+                if fields
+                else message.replace("*", "")
+            )
             payload = {
                 "@type": "MessageCard",
                 "@context": "http://schema.org/extensions",
                 "themeColor": color,
                 "summary": title,
                 "title": title,
-                "text": plain_message,
+                "text": text_body,
             }
+            if fields:
+                payload["sections"] = [
+                    {
+                        "facts": [{"name": k, "value": v} for k, v in fields],
+                        "text": detail_message if detail_message is not None else message,
+                    }
+                ]
 
         return await self._post_with_retries(
             self.settings.teams_webhook_url,
@@ -331,6 +426,10 @@ class NotificationManager:
         message: str,
         status: str,
         session: Optional[aiohttp.ClientSession] = None,
+        *,
+        fields: Optional[List[Tuple[str, str]]] = None,
+        detail_message: Optional[str] = None,
+        timestamp_iso: Optional[str] = None,
     ) -> bool:
         if status == "ok":
             color = 65280
@@ -338,15 +437,24 @@ class NotificationManager:
             color = 16753920
         else:
             color = 16711680
-        payload: Dict[str, Any] = {
-            "embeds": [
-                {
-                    "title": title,
-                    "description": message.replace("*", ""),
-                    "color": color,
-                }
-            ]
+        embed: Dict[str, Any] = {
+            "title": title,
+            "description": (
+                detail_message if detail_message is not None else message
+            )
+            if fields is not None
+            else message,
+            "color": color,
+            "footer": {"text": "PingPanda"},
         }
+        if fields:
+            embed["fields"] = [
+                {"name": k, "value": v, "inline": True} for k, v in fields
+            ]
+        if timestamp_iso:
+            embed["timestamp"] = timestamp_iso
+
+        payload: Dict[str, Any] = {"embeds": [embed]}
 
         if self.settings.discord_username:
             payload["username"] = self.settings.discord_username

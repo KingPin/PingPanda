@@ -85,7 +85,7 @@ async def test_flapping_alerts_deliver_with_high_alert_threshold(monkeypatch, tm
     )
     sent = []
 
-    async def fake_slack(title, message, status, session=None):
+    async def fake_slack(title, message, status, session=None, **kwargs):
         sent.append((title, status))
         return True
 
