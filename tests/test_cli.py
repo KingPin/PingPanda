@@ -43,3 +43,34 @@ def test_main_invokes_monitor_with_config(monkeypatch, tmp_path):
     assert config["SHOW_ONLY_SUCCESS"] == "true"
     assert captured.get("ran") is True
     assert config["DOMAINS"] == "example.com"
+
+
+def test_load_config_preserves_aliases_and_repeat_interval(monkeypatch):
+    monkeypatch.setenv("SUMMARY_INTERVAL", "120")
+    monkeypatch.setenv("FLAPPING_THRESHOLD", "4")
+    monkeypatch.setenv("ALERT_REPEAT_INTERVAL_SECONDS", "600")
+    monkeypatch.setattr(sys, "argv", ["pingpanda"])
+
+    args = pingpanda.parse_args()
+    config = pingpanda.load_config(args)
+
+    assert config["SUMMARY_INTERVAL"] == "120"
+    assert config["FLAPPING_THRESHOLD"] == "4"
+    assert config["ALERT_REPEAT_INTERVAL_SECONDS"] == "600"
+
+
+def test_parse_config_file_fallback_preserves_hash_without_leading_space(tmp_path):
+    cfg_file = tmp_path / "fallback.conf"
+    cfg_file.write_text(
+        "SLACK_CHANNEL=#alerts\n"
+        "DOMAINS=example.com  # trailing comment\n"
+        'DISCORD_USERNAME="Ping Panda #1"\n',
+        encoding="utf-8",
+    )
+
+    config = {}
+    pingpanda._parse_config_file_fallback(str(cfg_file), config)
+
+    assert config["SLACK_CHANNEL"] == "#alerts"
+    assert config["DOMAINS"] == "example.com"
+    assert config["DISCORD_USERNAME"] == "Ping Panda #1"

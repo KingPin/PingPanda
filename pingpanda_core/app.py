@@ -119,6 +119,15 @@ class PingPanda:
 
         self.logger.setLevel(log_level)
 
+        # Clear any handlers left from an earlier PingPanda() instance so
+        # repeated instantiation doesn't duplicate log lines or leak handles.
+        for existing in list(self.logger.handlers):
+            self.logger.removeHandler(existing)
+            try:
+                existing.close()
+            except OSError:
+                pass
+
         formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
 
         if str(self.config.get("log_to_terminal", "true")).lower() == "true":
@@ -172,16 +181,24 @@ class PingPanda:
                 return [str(item).strip() for item in raw_value if str(item).strip()]
             return [item.strip() for item in str(raw_value).split(",") if item.strip()]
 
-        self.interval = get_int("interval", 15)
+        self.interval = max(1, get_int("interval", 15))
         self.verbose = get_bool("verbose", False)
-        self.retry_count = get_int("retry_count", 3)
-        self.jitter_seconds = get_float("jitter_seconds", 5.0)
-        self.success_http_codes = [
-            int(code.strip())
-            for code in str(self.config.get("success_http_codes", "200")).split(",")
-            if code.strip()
-        ] or [200]
-        self.alert_threshold = get_int("alert_threshold", 3)
+        self.retry_count = max(1, get_int("retry_count", 3))
+        self.jitter_seconds = max(0.0, get_float("jitter_seconds", 5.0))
+        parsed_codes: List[int] = []
+        for raw_code in str(self.config.get("success_http_codes", "200")).split(","):
+            token = raw_code.strip()
+            if not token:
+                continue
+            try:
+                parsed_codes.append(int(token))
+            except ValueError:
+                self.logger.warning(
+                    "Invalid HTTP status code '%s' in SUCCESS_HTTP_CODES; skipping.",
+                    token,
+                )
+        self.success_http_codes = parsed_codes or [200]
+        self.alert_threshold = max(1, get_int("alert_threshold", 3))
         self.domains = get_list("domains", "google.com")
         self.ping_ips = get_list("ping_ips", "1.1.1.1")
         websites_config = self.config.get("check_website")
@@ -240,7 +257,7 @@ class PingPanda:
 
         self.enable_adaptive_backoff = get_bool("enable_adaptive_backoff", True)
         self.backoff_min_seconds = max(1.0, get_float("backoff_min_seconds", 10.0))
-        self.backoff_max_seconds = max(self.backoff_min_seconds, get_float("backoff_max_seconds", 300.0))
+        self.backoff_max_seconds = get_float("backoff_max_seconds", 300.0)
         self.circuit_breaker_threshold = max(1, get_int("circuit_breaker_threshold", 5))
         self.circuit_breaker_cooldown = max(10.0, get_float("circuit_breaker_cooldown_seconds", 60.0))
 
@@ -282,6 +299,16 @@ class PingPanda:
             )
             self.stats_log_format = "csv"
 
+        # Validate SSL warning/critical day thresholds
+        if self.ssl_critical_days > self.ssl_warn_days:
+            self.logger.warning(
+                "SSL_CRITICAL_DAYS (%s) is greater than SSL_WARN_DAYS (%s). "
+                "Setting critical threshold to equal warn threshold.",
+                self.ssl_critical_days,
+                self.ssl_warn_days,
+            )
+            self.ssl_critical_days = self.ssl_warn_days
+
         # Validate backoff configuration
         if self.backoff_max_seconds < self.backoff_min_seconds:
             self.logger.warning(
@@ -308,24 +335,54 @@ class PingPanda:
         gauge = exports["Gauge"]
         summary = exports["Summary"]
         start_server = exports["start_http_server"]
+        registry_cls = exports["CollectorRegistry"]
+        self.prometheus_registry = registry_cls()
 
-        self.dns_status = gauge("pingpanda_dns_status", "DNS resolution status", ["domain"])
-        self.ping_status = gauge("pingpanda_ping_status", "Ping status", ["target"])
-        self.website_status = gauge("pingpanda_website_status", "Website check status", ["url"])
-        self.ssl_status = gauge("pingpanda_ssl_status", "SSL certificate status", ["domain"])
+        self.dns_status = gauge(
+            "pingpanda_dns_status", "DNS resolution status", ["domain"], registry=self.prometheus_registry
+        )
+        self.ping_status = gauge(
+            "pingpanda_ping_status", "Ping status", ["target"], registry=self.prometheus_registry
+        )
+        self.website_status = gauge(
+            "pingpanda_website_status", "Website check status", ["url"], registry=self.prometheus_registry
+        )
+        self.ssl_status = gauge(
+            "pingpanda_ssl_status", "SSL certificate status", ["domain"], registry=self.prometheus_registry
+        )
 
-        self.dns_response_time = summary("pingpanda_dns_response_seconds", "DNS resolution time", ["domain"])
-        self.ping_response_time = summary("pingpanda_ping_response_seconds", "Ping response time", ["target"])
-        self.website_response_time = summary("pingpanda_website_response_seconds", "Website response time", ["url"])
+        self.dns_response_time = summary(
+            "pingpanda_dns_response_seconds", "DNS resolution time", ["domain"], registry=self.prometheus_registry
+        )
+        self.ping_response_time = summary(
+            "pingpanda_ping_response_seconds", "Ping response time", ["target"], registry=self.prometheus_registry
+        )
+        self.website_response_time = summary(
+            "pingpanda_website_response_seconds", "Website response time", ["url"], registry=self.prometheus_registry
+        )
 
-        self.ssl_days_remaining = gauge("pingpanda_ssl_days_remaining", "Days until SSL certificate expiry", ["domain"])
+        self.ssl_days_remaining = gauge(
+            "pingpanda_ssl_days_remaining", "Days until SSL certificate expiry", ["domain"], registry=self.prometheus_registry
+        )
 
-        self.dns_errors = counter("pingpanda_dns_errors_total", "Total DNS resolution errors", ["domain"])
-        self.ping_errors = counter("pingpanda_ping_errors_total", "Total ping errors", ["target"])
-        self.website_errors = counter("pingpanda_website_errors_total", "Total website check errors", ["url"])
-        self.ssl_errors = counter("pingpanda_ssl_errors_total", "Total SSL check errors", ["domain"])
+        self.dns_errors = counter(
+            "pingpanda_dns_errors_total", "Total DNS resolution errors", ["domain"], registry=self.prometheus_registry
+        )
+        self.ping_errors = counter(
+            "pingpanda_ping_errors_total", "Total ping errors", ["target"], registry=self.prometheus_registry
+        )
+        self.website_errors = counter(
+            "pingpanda_website_errors_total", "Total website check errors", ["url"], registry=self.prometheus_registry
+        )
+        self.ssl_errors = counter(
+            "pingpanda_ssl_errors_total", "Total SSL check errors", ["domain"], registry=self.prometheus_registry
+        )
 
-        start_server(self.prometheus_port, addr=self.prometheus_bind_address)
+        start_server(
+            self.prometheus_port,
+            addr=self.prometheus_bind_address,
+            registry=self.prometheus_registry,
+        )
         self.logger.info(
             "Prometheus metrics server started on %s:%s",
             self.prometheus_bind_address,
@@ -344,6 +401,7 @@ class PingPanda:
             return None
 
         cls._prometheus_exports = {
+            "CollectorRegistry": getattr(module, "CollectorRegistry"),
             "Counter": getattr(module, "Counter"),
             "Gauge": getattr(module, "Gauge"),
             "Summary": getattr(module, "Summary"),
@@ -357,7 +415,13 @@ class PingPanda:
             file_path=self.stats_persistence_file,
         )
         status_dir_override = self.config.get("status_dir")
-        status_dir = str(status_dir_override) if status_dir_override else None
+        status_dir: Optional[str] = None
+        if status_dir_override:
+            try:
+                status_dir = self._safe_path(self.log_dir, str(status_dir_override))
+            except ValueError as exc:
+                self.logger.warning("Unsafe STATUS_DIR rejected, using default: %s", exc)
+                status_dir = None
         self.persistence = PersistenceManager(
             self.logger,
             base_dir=self.log_dir,

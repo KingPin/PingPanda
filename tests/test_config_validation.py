@@ -62,8 +62,8 @@ def test_invalid_stats_log_format_defaults_to_csv():
         assert app.stats_log_format == "csv"
 
 
-def test_backoff_max_corrected_if_less_than_min():
-    """Backoff max should be set equal to min if it's less."""
+def test_backoff_max_corrected_if_less_than_min(caplog):
+    """Backoff max should warn and be set equal to min if it's less."""
     with tempfile.TemporaryDirectory() as tmpdir:
         config = {
             "BACKOFF_MIN_SECONDS": "100",
@@ -71,8 +71,73 @@ def test_backoff_max_corrected_if_less_than_min():
             "LOG_TO_FILE": "false",
             "LOG_DIR": tmpdir,
         }
-        app = PingPanda(config)
+        with caplog.at_level(logging.WARNING, logger="pingpanda"):
+            app = PingPanda(config)
         assert app.backoff_max_seconds == app.backoff_min_seconds == 100.0
+        assert "BACKOFF_MAX_SECONDS" in caplog.text
+
+
+def test_invalid_success_http_codes_skipped():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        app = PingPanda(
+            {
+                "SUCCESS_HTTP_CODES": "200,bad,204",
+                "LOG_TO_FILE": "false",
+                "LOG_DIR": tmpdir,
+            }
+        )
+        assert app.success_http_codes == [200, 204]
+
+        fallback_app = PingPanda(
+            {
+                "SUCCESS_HTTP_CODES": "nope",
+                "LOG_TO_FILE": "false",
+                "LOG_DIR": tmpdir,
+            }
+        )
+        assert fallback_app.success_http_codes == [200]
+
+
+def test_numeric_bounds_and_ssl_thresholds_clamped():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        app = PingPanda(
+            {
+                "INTERVAL": "0",
+                "RETRY_COUNT": "0",
+                "JITTER_SECONDS": "-5",
+                "ALERT_THRESHOLD": "0",
+                "SSL_WARN_DAYS": "10",
+                "SSL_CRITICAL_DAYS": "30",
+                "LOG_TO_FILE": "false",
+                "LOG_DIR": tmpdir,
+            }
+        )
+        assert app.interval == 1
+        assert app.retry_count == 1
+        assert app.jitter_seconds == 0.0
+        assert app.alert_threshold == 1
+        assert app.ssl_critical_days == 10
+
+
+def test_unsafe_status_dir_rejected():
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as outside:
+        app = PingPanda(
+            {
+                "STATUS_DIR": outside,
+                "LOG_TO_FILE": "false",
+                "LOG_DIR": tmpdir,
+            }
+        )
+        assert app.persistence.status_dir.startswith(tmpdir)
+
+
+def test_repeated_instantiation_does_not_duplicate_handlers():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg = {"LOG_TO_FILE": "false", "LOG_DIR": tmpdir}
+        app1 = PingPanda(cfg)
+        count_after_first = len(app1.logger.handlers)
+        app2 = PingPanda(cfg)
+        assert len(app2.logger.handlers) == count_after_first
 
 
 def test_valid_configuration_passes():

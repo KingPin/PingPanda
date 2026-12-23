@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 import sys
 from typing import Dict
 
@@ -31,11 +32,13 @@ _KNOWN_ENV_KEYS = {
     "ALERT_THRESHOLD", "ALERT_REPEAT_INTERVAL_SECONDS", "NOTIFY_RECOVERY",
     "NOTIFICATION_RETRY_ATTEMPTS", "NOTIFICATION_RETRY_BACKOFF_SECONDS",
     "ENABLE_PROMETHEUS", "PROMETHEUS_PORT", "PROMETHEUS_BIND_ADDRESS",
-    "ENABLE_ADVANCED_STATS", "SUMMARY_INTERVAL_SECONDS",
-    "STORE_STATS_LOG", "STATS_LOG_FORMAT", "STATS_LOG_MAX_SIZE",
+    "ENABLE_ADVANCED_STATS", "SUMMARY_INTERVAL_SECONDS", "SUMMARY_INTERVAL",
+    "STORE_STATS_LOG", "ENABLE_STATS_LOGGING",
+    "STATS_LOG_FORMAT", "STATS_LOG_MAX_SIZE", "STATS_LOG_SIZE", "LOG_ROTATION_SIZE",
     "STATS_LOG_BACKUP_COUNT", "STATS_LOG_FILE",
     "PERSIST_STATS", "STATS_PERSISTENCE_FILE",
-    "FLAP_THRESHOLD", "FLAP_WINDOW_SECONDS",
+    "FLAP_THRESHOLD", "FLAPPING_THRESHOLD",
+    "FLAP_WINDOW_SECONDS", "FLAPPING_WINDOW",
     "SHOW_ONLY_SUCCESS", "SHOW_ONLY_FAILURE",
     "ENABLE_ADAPTIVE_BACKOFF", "BACKOFF_MIN_SECONDS", "BACKOFF_MAX_SECONDS",
     "CIRCUIT_BREAKER_THRESHOLD", "CIRCUIT_BREAKER_COOLDOWN_SECONDS",
@@ -87,8 +90,13 @@ def _parse_config_file_fallback(path: str, config: Dict[str, str]) -> None:
             if "=" in line:
                 key, _, value = line.partition("=")
                 key = key.strip()
-                # Strip inline comments and surrounding quotes.
-                value = value.split("#", 1)[0].strip().strip('"').strip("'")
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                    value = value[1:-1]
+                else:
+                    # Strip inline comments only when preceded by whitespace so
+                    # values like SLACK_CHANNEL=#alerts are preserved.
+                    value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
                 if key in _KNOWN_ENV_KEYS:
                     config[key] = value
 
