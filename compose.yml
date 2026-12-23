@@ -40,6 +40,7 @@ services:
       - TEAMS_WEBHOOK_URL=
       - DISCORD_WEBHOOK_URL=
       - ALERT_THRESHOLD=3
+      - ALERT_REPEAT_INTERVAL_SECONDS=0
       - NOTIFY_RECOVERY=true
 
       # Prometheus settings

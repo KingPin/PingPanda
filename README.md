@@ -126,6 +126,15 @@ python pingpanda.py --verbose
 
 # Use a config file
 python pingpanda.py -c /path/to/pingpanda.env
+
+# Validate configuration and print summary without running checks
+python pingpanda.py -c /path/to/pingpanda.env --check-config
+
+# Run a single check cycle and exit (smoke test)
+python pingpanda.py -c /path/to/pingpanda.env --once
+
+# Send a test notification to configured Slack/Teams/Discord webhooks
+python pingpanda.py -c /path/to/pingpanda.env --test-notify
 ```
 
 ICMP requires elevated privileges. Either run with `sudo`, or grant the capability once:
@@ -136,7 +145,7 @@ sudo setcap cap_net_raw+ep $(readlink -f $(which python3))
 
 ## Configuration
 
-PingPanda reads settings from environment variables, an optional env-file (via `-c /path/to/file`), and `.env` in the working directory. CLI flags (`--verbose`, `--show-only-success`, `--show-only-failure`) override everything.
+PingPanda loads configuration in order (later sources override earlier ones): `.env` in the working directory → environment variables → `-c /path/to/file` → CLI flags (`--verbose`, `--show-only-success`, `--show-only-failure`). Missing `-c` files exit non-zero, and unknown keys in `-c` files print a warning.
 
 ### Core settings
 
@@ -145,9 +154,9 @@ PingPanda reads settings from environment variables, an optional env-file (via `
 | `INTERVAL` | Check interval in seconds | `15` |
 | `RETRY_COUNT` | Retry attempts per check | `3` |
 | `JITTER_SECONDS` | Random jitter added to `INTERVAL` | `5.0` |
-| `VERBOSE` | Enable verbose logging | `false` |
+| `VERBOSE` | Enable verbose (`DEBUG`) logging | `false` |
 | `LOG_LEVEL` | `DEBUG` / `INFO` / `WARNING` / `ERROR` | `INFO` |
-| `LOG_DIR` | Directory for log files | `/logs` |
+| `LOG_DIR` | Directory for log files | `./logs` (local), `/logs` (Docker) |
 | `LOG_FILE` | Log file name | `pingpanda.log` |
 | `LOG_TO_FILE` | Write logs to file | `true` |
 | `LOG_TO_TERMINAL` | Write logs to stdout | `true` |
@@ -183,6 +192,7 @@ PingPanda reads settings from environment variables, an optional env-file (via `
 | `DISCORD_USERNAME` | Discord bot username | `PingPanda` |
 | `DISCORD_AVATAR_URL` | Discord avatar URL | _(empty)_ |
 | `ALERT_THRESHOLD` | Consecutive failures before alerting | `3` |
+| `ALERT_REPEAT_INTERVAL_SECONDS` | Repeat outage/warning alerts every N seconds while unresolved (`0` = off) | `0` |
 | `NOTIFY_RECOVERY` | Send a "recovered" message | `true` |
 | `NOTIFICATION_RETRY_ATTEMPTS` | Retries for failed webhook POST | `3` |
 | `NOTIFICATION_RETRY_BACKOFF_SECONDS` | Backoff between retries | `1.0` |
@@ -350,7 +360,7 @@ flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127
 
 **Slack/Teams/Discord webhook returns non-2xx** — PingPanda retries `NOTIFICATION_RETRY_ATTEMPTS` times. Enable `--verbose` to see the raw response body.
 
-**Target never recovers after an outage** — the circuit may still be open. Check the logs for `circuit opened` / `circuit half-open`, or lower `CIRCUIT_BREAKER_COOLDOWN_SECONDS`.
+**Target never recovers after an outage** — the circuit may still be open. Check the logs for `Circuit opened` / `Circuit half-open`, or lower `CIRCUIT_BREAKER_COOLDOWN_SECONDS`.
 
 **Alert storm from a flapping host** — increase `FLAP_THRESHOLD` or `ALERT_THRESHOLD`, or raise `INTERVAL`.
 
