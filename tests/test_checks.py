@@ -420,3 +420,60 @@ async def test_prometheus_metrics_updated_on_failure(monkeypatch):
     mock_status.labels.return_value.set.assert_called_with(0)  # 0 = ERROR
     mock_errors.labels.assert_called_with(target="1.1.1.1")
     mock_errors.labels.return_value.inc.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_check_failures_log_error_with_reason(monkeypatch, caplog):
+    app = DummyApp()
+    app.logger.propagate = True
+    app.retry_count = 1
+    app.enable_dns = True
+    app.domains = ["bad.example"]
+    app.enable_ping = True
+    app.ping_ips = ["192.0.2.1"]
+    app.enable_website_check = True
+    app.websites = ["https://bad.example"]
+    app.enable_ssl_check = True
+    app.ssl_check_domains = ["bad.example"]
+
+    mock_resolver = MagicMock()
+    mock_resolver.query = AsyncMock(side_effect=RuntimeError("dns boom"))
+    app.dns_resolver = mock_resolver
+
+    monkeypatch.setattr(
+        checks_module.aioping, "ping", AsyncMock(side_effect=OSError("network unreachable"))
+    )
+
+    mock_response = AsyncMock()
+    mock_response.status = 502
+    mock_response.__aenter__.return_value = mock_response
+    mock_response.__aexit__.return_value = None
+    mock_response.raise_for_status = MagicMock(
+        side_effect=aiohttp.ClientResponseError(
+            request_info=MagicMock(), history=(), status=502
+        )
+    )
+    mock_session = MagicMock()
+    mock_session.get.return_value = mock_response
+    app.http_session = mock_session
+
+    monkeypatch.setattr(
+        SSLCheck,
+        "_get_ssl_days_remaining",
+        MagicMock(side_effect=OSError("ssl handshake failed")),
+    )
+
+    with caplog.at_level(logging.ERROR, logger=app.logger.name):
+        await DNSCheck(CheckDependencies(app=app, stats=None)).run()
+        await PingCheck(CheckDependencies(app=app, stats=None)).run()
+        await WebsiteCheck(CheckDependencies(app=app, stats=None)).run()
+        ssl_check = SSLCheck(CheckDependencies(app=app, stats=None))
+        await ssl_check.run()
+        await ssl_check.close()
+
+    error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+    combined = "\n".join(r.getMessage() for r in error_records)
+    assert "dns boom" in combined
+    assert "network unreachable" in combined
+    assert "HTTP Status: 502" in combined
+    assert "ssl handshake failed" in combined

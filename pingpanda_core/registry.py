@@ -120,7 +120,7 @@ class BaseCheck(ABC):
 
         ctx = self.ctx
         if not (ctx.show_only_success or ctx.show_only_failure):
-            ctx.logger.info("Starting %s checks...", self.check_name)
+            ctx.logger.debug("Starting %s checks...", self.check_name)
 
         tasks = [self._check_single(t) for t in self.targets if t]
         results = await asyncio.gather(*tasks, return_exceptions=True)

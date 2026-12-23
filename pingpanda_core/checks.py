@@ -67,6 +67,7 @@ class DNSCheck(BaseCheck):
             return
 
         success = False
+        last_exc: Optional[Exception] = None
 
         try:
             async for attempt in AsyncRetrying(
@@ -102,6 +103,7 @@ class DNSCheck(BaseCheck):
                     )
                     success = True
         except Exception as exc:
+            last_exc = exc
             if app.verbose:
                 app.logger.debug(
                     "DNS Resolution for %s failed after %s attempts: %s",
@@ -113,15 +115,16 @@ class DNSCheck(BaseCheck):
         await self._record_stats_result(domain, success)
 
         if not success:
+            reason = (str(last_exc) or type(last_exc).__name__) if last_exc else "unknown error"
             if app._should_log_result(False):
-                app.logger.error("DNS Resolution for %s: FAIL", safe_domain)
+                app.logger.error("DNS Resolution for %s: FAIL — %s", safe_domain, reason)
 
             if app.enable_prometheus:
                 app.dns_status.labels(domain=domain).set(0)
                 app.dns_errors.labels(domain=domain).inc()
 
             await app.send_notification(
-                f"Failed to resolve domain after {app.retry_count} attempts",
+                f"Failed to resolve domain after {app.retry_count} attempts: {reason}",
                 status="error",
                 check_type="DNS",
                 target=domain,
@@ -156,6 +159,7 @@ class PingCheck(BaseCheck):
             return
 
         success = False
+        last_exc: Optional[Exception] = None
 
         try:
             async for attempt in AsyncRetrying(
@@ -184,6 +188,7 @@ class PingCheck(BaseCheck):
                     )
                     success = True
         except Exception as exc:
+            last_exc = exc
             if app.verbose:
                 app.logger.debug(
                     "Ping to %s failed after %s attempts: %s",
@@ -195,15 +200,16 @@ class PingCheck(BaseCheck):
         await self._record_stats_result(ip, success)
 
         if not success:
+            reason = (str(last_exc) or type(last_exc).__name__) if last_exc else "unknown error"
             if app._should_log_result(False):
-                app.logger.error("Ping to %s: FAIL", safe_ip)
+                app.logger.error("Ping to %s: FAIL — %s", safe_ip, reason)
 
             if app.enable_prometheus:
                 app.ping_status.labels(target=ip).set(0)
                 app.ping_errors.labels(target=ip).inc()
 
             await app.send_notification(
-                f"Failed to ping host after {app.retry_count} attempts",
+                f"Failed to ping host after {app.retry_count} attempts: {reason}",
                 status="error",
                 check_type="Ping",
                 target=ip,
@@ -301,7 +307,7 @@ class WebsiteCheck(BaseCheck):
             if isinstance(exc, (aiohttp.ClientResponseError, _UnexpectedHTTPStatusError)):
                 fail_msg = f"Website check failed: HTTP {exc.status}"
                 if app._should_log_result(False):
-                    app.logger.warning(
+                    app.logger.error(
                         "Website check for %s: FAIL (HTTP Status: %s, Time: %.2fms)",
                         safe_website, exc.status,
                         (time.perf_counter() - start_time) * 1000,
@@ -326,14 +332,17 @@ class WebsiteCheck(BaseCheck):
                 app.website_errors.labels(url=website).inc()
 
         except Exception as exc:
+            reason = str(exc) or type(exc).__name__
             if app.verbose:
                 app.logger.debug(
                     "Website check for %s failed with unexpected error: %s",
-                    safe_website, exc,
+                    safe_website, reason,
                 )
             success = False
+            if app._should_log_result(False):
+                app.logger.error("Website check for %s: FAIL — %s", safe_website, reason)
             await app.send_notification(
-                f"Website check failed with unexpected error: {exc}",
+                f"Website check failed with unexpected error: {reason}",
                 status="error",
                 check_type="Website",
                 target=website,
@@ -452,7 +461,7 @@ class SSLCheck(BaseCheck):
                         )
                     else:
                         if app._should_log_result(False):
-                            app.logger.warning("SSL check for %s: %s", safe_domain, message)
+                            app.logger.error("SSL check for %s: FAIL — %s", safe_domain, message)
                         await app.send_notification(
                             message, status="error", check_type="SSL", target=domain,
                         )
@@ -465,14 +474,17 @@ class SSLCheck(BaseCheck):
                             app.ssl_errors.labels(domain=domain).inc()
 
         except Exception as exc:
+            reason = str(exc) or type(exc).__name__
             if app.verbose:
                 app.logger.debug(
                     "SSL check for %s failed after %s attempts: %s",
-                    safe_domain, app.retry_count, exc,
+                    safe_domain, app.retry_count, reason,
                 )
             success = False
+            if app._should_log_result(False):
+                app.logger.error("SSL check for %s: FAIL — %s", safe_domain, reason)
             await app.send_notification(
-                f"Failed to check SSL certificate: {exc}",
+                f"Failed to check SSL certificate: {reason}",
                 status="error",
                 check_type="SSL",
                 target=domain,

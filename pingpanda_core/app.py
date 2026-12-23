@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import signal
+import sys
 import time
 import random
 import asyncio
@@ -110,8 +111,21 @@ class PingPanda:
             )
         return resolved
 
+    @staticmethod
+    def _parse_bool(value: Any, default: bool = False) -> bool:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return bool(default)
+        if isinstance(value, (int, float)):
+            return bool(value)
+        return str(value).strip().lower() in {"true", "1", "yes", "on"}
+
     def _setup_logging(self) -> None:
+        verbose = self._parse_bool(self.config.get("verbose"), False)
         log_level = getattr(logging, str(self.config.get("log_level", "INFO")).upper(), logging.INFO)
+        if verbose and log_level > logging.DEBUG:
+            log_level = logging.DEBUG
         log_dir = os.path.realpath(str(self.config.get("log_dir", "./logs")))
         log_file = os.path.join(log_dir, os.path.basename(str(self.config.get("log_file", "pingpanda.log"))))
         max_log_size = int(self.config.get("max_log_size", 1048576))
@@ -130,12 +144,13 @@ class PingPanda:
 
         formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
 
-        if str(self.config.get("log_to_terminal", "true")).lower() == "true":
-            console_handler = logging.StreamHandler()
+        self.log_to_terminal = self._parse_bool(self.config.get("log_to_terminal"), True)
+        if self.log_to_terminal:
+            console_handler = logging.StreamHandler(sys.stdout)
             console_handler.setFormatter(formatter)
             self.logger.addHandler(console_handler)
 
-        if str(self.config.get("log_to_file", "true")).lower() == "true":
+        if self._parse_bool(self.config.get("log_to_file"), True):
             try:
                 os.makedirs(log_dir, exist_ok=True)
                 file_handler = RotatingFileHandler(log_file, maxBytes=max_log_size, backupCount=log_backup_count)
@@ -150,14 +165,7 @@ class PingPanda:
 
     def _load_config(self) -> None:
         def get_bool(key: str, default: bool = False) -> bool:
-            value = self.config.get(key, default)
-            if isinstance(value, bool):
-                return value
-            if value is None:
-                return bool(default)
-            if isinstance(value, (int, float)):
-                return bool(value)
-            return str(value).strip().lower() in {"true", "1", "yes", "on"}
+            return self._parse_bool(self.config.get(key, default), default)
 
         def get_int(key: str, default: int) -> int:
             value = self.config.get(key, default)
@@ -591,10 +599,11 @@ class PingPanda:
             self._last_stats_save = now
 
     def output_status_summary(self) -> None:
-        # Always print startup information directly so it's visible regardless
-        # of LOG_LEVEL. Use print() for the banner; subsequent details use logger.
-        print("=== PingPanda Status Summary ===", flush=True)
-        print(f"Running with interval: {self.interval}s", flush=True)
+        # Only print directly when INFO logging is suppressed so the banner
+        # is never duplicated on the terminal.
+        if self.log_to_terminal and not self.logger.isEnabledFor(logging.INFO):
+            print("=== PingPanda Status Summary ===", flush=True)
+            print(f"Running with interval: {self.interval}s", flush=True)
         self.logger.info("=== PingPanda Status Summary ===")
         self.logger.info("Running with interval: %s seconds", self.interval)
 
@@ -618,6 +627,39 @@ class PingPanda:
             self.logger.info("Filtering: Showing only FAILED results")
         else:
             self.logger.info("Filtering: Showing ALL results")
+
+        channels: List[str] = []
+        if self.slack_webhook_url:
+            channels.append("Slack")
+        if self.teams_webhook_url:
+            channels.append("Teams")
+        if self.discord_webhook_url:
+            channels.append("Discord")
+
+        if channels:
+            repeat_info = (
+                f", repeat={self.alert_repeat_interval}s"
+                if self.alert_repeat_interval > 0
+                else ""
+            )
+            self.logger.info(
+                "Notifications: %s (threshold=%s, recovery=%s%s)",
+                ", ".join(channels),
+                self.alert_threshold,
+                "on" if self.notify_recovery else "off",
+                repeat_info,
+            )
+        else:
+            self.logger.info("Notifications: none configured")
+
+        if self.enable_prometheus:
+            self.logger.info(
+                "Prometheus metrics: ENABLED (http://%s:%s/metrics)",
+                self.prometheus_bind_address,
+                self.prometheus_port,
+            )
+        else:
+            self.logger.info("Prometheus metrics: DISABLED")
 
         if self.enable_adaptive_backoff:
             self.logger.info(
@@ -716,7 +758,8 @@ class PingPanda:
 
     async def _cleanup(self) -> None:
         self.logger.info("PingPanda shutting down...")
-        print("\nPingPanda shutting down...", flush=True)
+        if self.log_to_terminal and not self.logger.isEnabledFor(logging.INFO):
+            print("\nPingPanda shutting down...", flush=True)
 
         if self.http_session:
             await self.http_session.close()

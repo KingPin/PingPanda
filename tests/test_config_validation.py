@@ -1,6 +1,7 @@
 """Tests for configuration validation."""
 
 import logging
+import sys
 import tempfile
 
 import pytest
@@ -204,4 +205,55 @@ def test_ssl_parse_domain(domain, expected_host, expected_port):
     host, port = check._parse_domain(domain)
     assert host == expected_host
     assert port == expected_port
+
+
+def test_verbose_sets_logger_level_to_debug():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        app = PingPanda(
+            {
+                "VERBOSE": "true",
+                "LOG_LEVEL": "INFO",
+                "LOG_TO_FILE": "false",
+                "LOG_DIR": tmpdir,
+            }
+        )
+        assert app.logger.level == logging.DEBUG
+
+
+def test_console_handler_uses_stdout():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        app = PingPanda(
+            {
+                "LOG_TO_TERMINAL": "true",
+                "LOG_TO_FILE": "false",
+                "LOG_DIR": tmpdir,
+            }
+        )
+        stream_handlers = [
+            h for h in app.logger.handlers if isinstance(h, logging.StreamHandler)
+        ]
+        assert stream_handlers
+        assert stream_handlers[0].stream is sys.stdout
+
+
+def test_status_summary_not_duplicated_and_includes_notifications_and_prometheus(capsys):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        app = PingPanda(
+            {
+                "LOG_LEVEL": "INFO",
+                "LOG_TO_TERMINAL": "true",
+                "LOG_TO_FILE": "false",
+                "LOG_DIR": tmpdir,
+                "SLACK_WEBHOOK_URL": "https://hooks.slack.test/abc",
+                "ALERT_THRESHOLD": "2",
+                "ALERT_REPEAT_INTERVAL_SECONDS": "600",
+                "ENABLE_PROMETHEUS": "false",
+            }
+        )
+        capsys.readouterr()
+        app.output_status_summary()
+        out = capsys.readouterr().out
+        assert out.count("=== PingPanda Status Summary ===") == 1
+        assert "Notifications: Slack (threshold=2, recovery=on, repeat=600.0s)" in out
+        assert "Prometheus metrics: DISABLED" in out
 
