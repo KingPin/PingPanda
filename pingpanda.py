@@ -15,6 +15,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
     parser.add_argument("--show-only-success", action="store_true", help="Show only successful check results")
     parser.add_argument("--show-only-failure", action="store_true", help="Show only failed check results")
+    parser.add_argument("--once", action="store_true", help="Run a single check cycle and exit")
+    parser.add_argument("--check-config", action="store_true", help="Validate configuration, print summary, and exit")
+    parser.add_argument("--test-notify", action="store_true", help="Send a test notification to configured webhooks and exit")
     parser.add_argument("--version", action="version", version="PingPanda v1.1.0")
     return parser.parse_args()
 
@@ -46,30 +49,52 @@ _KNOWN_ENV_KEYS = {
 }
 
 
-def load_config(args: argparse.Namespace) -> Dict[str, str]:
-    # Start from the allowlisted subset of the current environment.
-    config: Dict[str, str] = {k: v for k, v in os.environ.items() if k in _KNOWN_ENV_KEYS}
+def _load_env_file(
+    path: str, config: Dict[str, str], *, warn_unknown: bool = False
+) -> None:
+    """Load allowlisted keys from an env-style config file."""
+    try:
+        from dotenv import dotenv_values
+    except ImportError:
+        # Graceful fallback: parse manually if python-dotenv is absent.
+        _parse_config_file_fallback(path, config, warn_unknown=warn_unknown)
+    else:
+        # dotenv_values() parses KEY=value, supports inline # comments,
+        # quoted values, and multi-line values.
+        for key, value in dotenv_values(path).items():
+            if key in _KNOWN_ENV_KEYS and value is not None:
+                config[key] = value
+            elif warn_unknown:
+                print(
+                    f"[PingPanda] WARNING: ignoring unknown config key '{key}' in {path}",
+                    file=sys.stderr,
+                )
 
+
+def load_config(args: argparse.Namespace) -> Dict[str, str]:
+    config: Dict[str, str] = {}
+
+    # 1. Load .env from the working directory if present.
+    if os.path.isfile(".env"):
+        _load_env_file(".env", config, warn_unknown=False)
+
+    # 2. Overlay the allowlisted subset of the current environment.
+    for k, v in os.environ.items():
+        if k in _KNOWN_ENV_KEYS:
+            config[k] = v
+
+    # 3. Overlay explicit -c/--config file (fail fast if missing, warn on typos).
     if args.config:
         config_path = os.path.expanduser(args.config)
         if not os.path.exists(config_path):
             print(
-                f"[PingPanda] WARNING: config file not found: {config_path}",
+                f"[PingPanda] ERROR: config file not found: {config_path}",
                 file=sys.stderr,
             )
-        else:
-            try:
-                from dotenv import dotenv_values
-            except ImportError:
-                # Graceful fallback: parse manually if python-dotenv is absent.
-                _parse_config_file_fallback(config_path, config)
-            else:
-                # dotenv_values() parses KEY=value, supports inline # comments,
-                # quoted values, and multi-line values.
-                for key, value in dotenv_values(config_path).items():
-                    if key in _KNOWN_ENV_KEYS and value is not None:
-                        config[key] = value
+            raise SystemExit(2)
+        _load_env_file(config_path, config, warn_unknown=True)
 
+    # 4. CLI flags override everything.
     if args.verbose:
         config["VERBOSE"] = "true"
     if args.show_only_success:
@@ -80,7 +105,9 @@ def load_config(args: argparse.Namespace) -> Dict[str, str]:
     return config
 
 
-def _parse_config_file_fallback(path: str, config: Dict[str, str]) -> None:
+def _parse_config_file_fallback(
+    path: str, config: Dict[str, str], warn_unknown: bool = False
+) -> None:
     """Minimal KEY=value parser used when python-dotenv is not installed."""
     with open(path, "r", encoding="utf-8") as fh:
         for line in fh:
@@ -99,6 +126,11 @@ def _parse_config_file_fallback(path: str, config: Dict[str, str]) -> None:
                     value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
                 if key in _KNOWN_ENV_KEYS:
                     config[key] = value
+                elif warn_unknown:
+                    print(
+                        f"[PingPanda] WARNING: ignoring unknown config key '{key}' in {path}",
+                        file=sys.stderr,
+                    )
 
 
 def main() -> None:
@@ -106,8 +138,17 @@ def main() -> None:
     args = parse_args()
     config = load_config(args)
     monitor = PingPandaApp(config)
+    if args.check_config:
+        monitor.output_status_summary()
+        return
+    if args.test_notify:
+        ok = asyncio.run(monitor.test_notifications())
+        sys.exit(0 if ok else 1)
     try:
-        asyncio.run(monitor.run())
+        if args.once:
+            asyncio.run(monitor.run(once=True))
+        else:
+            asyncio.run(monitor.run())
     except KeyboardInterrupt:
         # Graceful shutdown on Ctrl+C - cleanup is handled in app.run()
         pass

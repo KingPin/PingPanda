@@ -79,3 +79,41 @@ def test_maybe_save_stats_persists_periodically(monkeypatch, tmp_path):
     app._maybe_save_stats()
     app.stats_manager.save.assert_called_once()
     assert app._last_stats_save == 130.0
+
+
+@pytest.mark.asyncio
+async def test_run_once_executes_single_cycle_and_cleans_up(tmp_path):
+    app = PingPanda(
+        {
+            "LOG_DIR": str(tmp_path),
+            "LOG_TO_FILE": "false",
+            "ENABLE_DNS": "false",
+            "ENABLE_PING": "false",
+            "ENABLE_WEBSITE_CHECK": "false",
+            "ENABLE_SSL_CHECK": "false",
+            "INTERVAL": "300",
+            "JITTER_SECONDS": "0",
+        }
+    )
+
+    runs = 0
+    closed = []
+
+    class DummyCheck:
+        async def run(self):
+            nonlocal runs
+            runs += 1
+
+        async def close(self):
+            closed.append(True)
+
+    dummy = DummyCheck()
+    app._check_instances = {"dummy": dummy}
+    app._check_jobs = [dummy.run]
+
+    await asyncio.wait_for(app.run(once=True), timeout=2.0)
+
+    assert runs == 1
+    assert closed == [True]
+    assert app.http_session is None
+    assert app.dns_resolver is None

@@ -500,8 +500,8 @@ class PingPanda:
         check_type: str,
         target: str,
         bypass_threshold: bool = False,
-    ) -> None:
-        await self.notifier.notify(
+    ) -> bool:
+        return await self.notifier.notify(
             message,
             status=status,
             check_type=check_type,
@@ -509,6 +509,25 @@ class PingPanda:
             session=self.http_session,
             bypass_threshold=bypass_threshold,
         )
+
+    async def test_notifications(self) -> bool:
+        if not (
+            self.slack_webhook_url
+            or self.teams_webhook_url
+            or self.discord_webhook_url
+        ):
+            self.logger.warning("No notification webhooks configured; nothing to test.")
+            return False
+
+        async with aiohttp.ClientSession() as session:
+            return await self.notifier.notify(
+                "Test notification from PingPanda",
+                status="ok",
+                check_type="Test",
+                target="webhook",
+                session=session,
+                bypass_threshold=True,
+            )
 
     def _log_filter_notice(self, key: str, message: str, level: int = logging.INFO) -> None:
         if key not in self._filter_log_tracker:
@@ -616,7 +635,7 @@ class PingPanda:
 
         self.logger.info("===============================")
 
-    async def run(self) -> None:
+    async def run(self, once: bool = False) -> None:
         self.output_status_summary()
 
         if self.enable_advanced_stats:
@@ -664,7 +683,7 @@ class PingPanda:
                 self._maybe_output_summary()
                 self._maybe_save_stats()
 
-                if self._stop_event.is_set():
+                if once or self._stop_event.is_set():
                     break
 
                 elapsed = time.monotonic() - loop_start

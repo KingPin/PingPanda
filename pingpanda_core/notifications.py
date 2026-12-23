@@ -74,7 +74,7 @@ class NotificationManager:
         target: str,
         session: Optional[aiohttp.ClientSession] = None,
         bypass_threshold: bool = False,
-    ) -> None:
+    ) -> bool:
         status_key = self._status_key(check_type, target)
         is_recovery = (
             status == "ok"
@@ -83,7 +83,7 @@ class NotificationManager:
         )
 
         if not bypass_threshold and not self._should_notify(check_type, target, status):
-            return
+            return False
 
         if is_recovery:
             self.logger.info(
@@ -123,15 +123,17 @@ class NotificationManager:
 
         if not tasks:
             self.logger.debug("Notification suppressed; no webhook endpoints configured")
-            return
+            return False
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        
+
         for idx, result in enumerate(results):
             if isinstance(result, Exception):
                 self.logger.error(
                     "Notification to %s failed: %r", channels[idx], result
                 )
+
+        return all(result is True for result in results)
 
     def _status_key(self, check_type: str, target: str) -> str:
         return f"{check_type}_{target}"
