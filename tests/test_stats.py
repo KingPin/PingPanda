@@ -6,7 +6,7 @@ import pytest
 from pingpanda_core.notifications import NotificationManager, NotificationSettings
 from pingpanda_core.persistence import PersistenceManager, StatsPersistenceSettings
 from pingpanda_core.registry import BaseCheck, CheckDependencies
-from pingpanda_core.stats import StatsManager, StatsSettings
+from pingpanda_core.stats import StatsManager, StatsSettings, TargetStats, format_duration
 
 
 def _make_settings(tmp_path, persist: bool = False) -> StatsSettings:
@@ -196,3 +196,42 @@ def test_output_summary_logs_stats(tmp_path, caplog):
 
     assert "PingPanda Target Statistics Summary" in caplog.text
     assert "1/1 targets UP" in caplog.text or "0/1 targets UP" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "seconds,expected",
+    [
+        (-5, "0.0s"),
+        (12.34, "12.3s"),
+        (65, "1m 5s"),
+        (3661, "1h 1m 1s"),
+        (90061, "1d 1h 1m"),
+    ],
+)
+def test_format_duration(seconds, expected):
+    assert format_duration(seconds) == expected
+
+
+def test_output_summary_uses_human_durations_and_dates(tmp_path, caplog):
+    logger_name = "pingpanda.tests.stats.human_summary"
+    manager = StatsManager(logging.getLogger(logger_name), _make_settings(tmp_path))
+
+    t0 = datetime(2026, 12, 23, 10, 0, 0)
+    t1 = datetime(2026, 12, 23, 10, 5, 0)
+    t2 = datetime(2026, 12, 23, 11, 10, 30)
+
+    ts = TargetStats("Ping:1.1.1.1")
+    ts.last_check_time = t0
+    ts._status_start_time = t0
+    ts.update_status("up", timestamp=t0)
+    ts.update_status("down", timestamp=t1)
+    ts.update_status("up", timestamp=t2)
+    manager.target_stats["Ping:1.1.1.1"] = ts
+
+    with caplog.at_level(logging.INFO, logger=logger_name):
+        manager.output_summary()
+
+    assert "Total Uptime: 5m 0s" in caplog.text
+    assert "Total Downtime: 1h 5m 30s" in caplog.text
+    assert "Last change: 2026-12-23 11:10:30" in caplog.text
+    assert "2026-12-23 10:05:00 - 2026-12-23 11:10:30 (1h 5m 30s)" in caplog.text

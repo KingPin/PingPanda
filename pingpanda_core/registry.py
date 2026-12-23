@@ -35,6 +35,8 @@ if TYPE_CHECKING:
     from .app import PingPanda
     from .stats import StatsManager
 
+from .stats import format_duration
+
 
 # ---------------------------------------------------------------------------
 # Registry
@@ -166,10 +168,20 @@ class BaseCheck(ABC):
             )
         elif result.status_changed and success and not result.is_flapping:
             ts = self.stats.target_stats.get(key)
-            downtime = ts.total_downtime if ts else 0.0
+            downtime = 0.0
+            if ts:
+                if (
+                    ts.downtime_periods
+                    and "start" in ts.downtime_periods[-1]
+                    and "end" in ts.downtime_periods[-1]
+                ):
+                    last_period = ts.downtime_periods[-1]
+                    downtime = (last_period["end"] - last_period["start"]).total_seconds()
+                else:
+                    downtime = ts.total_downtime
             self.ctx.logger.info(
-                "%s %s recovered (was down for %.1fs)",
-                self.check_name, target, downtime,
+                "%s %s recovered (was down for %s)",
+                self.check_name, target, format_duration(downtime),
             )
 
     async def close(self) -> None:

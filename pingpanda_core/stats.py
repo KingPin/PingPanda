@@ -15,6 +15,24 @@ from typing import Any, Dict, Optional
 from .persistence import PersistenceManager
 
 
+def format_duration(seconds: float) -> str:
+    """Format a duration in seconds as a human-readable string."""
+    seconds = max(0.0, float(seconds))
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    if seconds < 3600:
+        minutes, rem = divmod(int(seconds), 60)
+        return f"{minutes}m {rem}s"
+    if seconds < 86400:
+        hours, rem = divmod(int(seconds), 3600)
+        minutes, secs = divmod(rem, 60)
+        return f"{hours}h {minutes}m {secs}s"
+    days, rem = divmod(int(seconds), 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    return f"{days}d {hours}h {minutes}m"
+
+
 class TargetStats:
     """Track uptime/downtime statistics for a single monitored target.
 
@@ -413,8 +431,8 @@ class StatsManager:
             overall_stats['ips_up'], overall_stats['total_ips'],
         )
         self.logger.info("Overall Availability: %.2f%%", overall_stats['overall_availability'])
-        self.logger.info("Total Uptime: %.1fs", overall_stats['total_uptime'])
-        self.logger.info("Total Downtime: %.1fs", overall_stats['total_downtime'])
+        self.logger.info("Total Uptime: %s", format_duration(overall_stats['total_uptime']))
+        self.logger.info("Total Downtime: %s", format_duration(overall_stats['total_downtime']))
         self.logger.info("Total Downtime Events: %s", overall_stats['total_downtime_events'])
         if overall_stats['total_flapping_ips'] > 0:
             self.logger.warning("Flapping targets: %s", overall_stats['total_flapping_ips'])
@@ -441,13 +459,13 @@ class StatsManager:
                     status_str, target_label, stats.current_status.upper(), flap_indicator,
                 )
                 self.logger.info(
-                    "    Availability: %.2f%% | In current state: %.1fs",
-                    availability, current_duration,
+                    "    Availability: %.2f%% | In current state: %s",
+                    availability, format_duration(current_duration),
                 )
                 self.logger.info(
-                    "    Uptime: %.1fs | Downtime: %.1fs | Events: %s | Last change: %s",
-                    stats.total_uptime, stats.total_downtime,
-                    stats.downtime_events, stats.last_status_change.strftime('%H:%M:%S'),
+                    "    Uptime: %s | Downtime: %s | Events: %s | Last change: %s",
+                    format_duration(stats.total_uptime), format_duration(stats.total_downtime),
+                    stats.downtime_events, stats.last_status_change.strftime('%Y-%m-%d %H:%M:%S'),
                 )
 
                 if stats.downtime_periods:
@@ -456,15 +474,15 @@ class StatsManager:
                         "    Recent outages: %s (showing last 3)", len(recent_outages)
                     )
                     for i, period in enumerate(recent_outages):
-                        start = period["start"].strftime('%H:%M:%S')
-                        end = period["end"].strftime('%H:%M:%S') if "end" in period else "ongoing"
+                        start = period["start"].strftime('%Y-%m-%d %H:%M:%S')
+                        end = period["end"].strftime('%Y-%m-%d %H:%M:%S') if "end" in period else "ongoing"
                         duration = (
                             (period["end"] - period["start"]).total_seconds()
                             if "end" in period
                             else current_duration
                         )
                         self.logger.info(
-                            "      %s. %s - %s (%.1fs)", i + 1, start, end, duration
+                            "      %s. %s - %s (%s)", i + 1, start, end, format_duration(duration)
                         )
 
         self.logger.info("==========================================")
