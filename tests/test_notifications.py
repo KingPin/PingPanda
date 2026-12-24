@@ -277,3 +277,122 @@ async def test_native_card_layouts_and_asterisk_preservation(monkeypatch, tmp_pa
     assert "timestamp" in discord_embed
     assert all(f["inline"] is True for f in discord_embed["fields"])
     assert any(f["name"] == "Target" and f["value"] == "*.example.com" for f in discord_embed["fields"])
+
+
+@pytest.mark.asyncio
+async def test_failed_delivery_retries_and_avoids_phantom_recovery(monkeypatch, tmp_path):
+    manager, _ = _make_manager(tmp_path, alert_threshold=2, alert_repeat_interval=0.0)
+    results = iter([False, True])
+    calls = []
+
+    async def fake_slack(title, message, status, session=None, **kwargs):
+        calls.append(status)
+        return next(results)
+
+    monkeypatch.setattr(manager, "_send_slack", fake_slack)
+
+    # First failure below threshold -> no send.
+    assert await manager.notify("down 1", "error", "Ping", "1.1.1.1") is False
+    assert calls == []
+
+    # Second failure hits threshold, webhook POST fails -> must NOT mark alerted.
+    assert await manager.notify("down 2", "error", "Ping", "1.1.1.1") is False
+    assert calls == ["error"]
+
+    # If target recovers before any outage alert was delivered, no phantom RECOVERED.
+    assert await manager.notify("up", "ok", "Ping", "1.1.1.1") is False
+    assert calls == ["error"]
+
+    # New outage with working webhook retries cleanly.
+    results = iter([False, True])
+    assert await manager.notify("down 1", "error", "Ping", "1.1.1.1") is False
+    assert await manager.notify("down 2", "error", "Ping", "1.1.1.1") is False
+    assert await manager.notify("down 3", "error", "Ping", "1.1.1.1") is True
+    assert calls == ["error", "error", "error"]
+
+
+@pytest.mark.asyncio
+async def test_failed_warning_delivery_retries_on_next_cycle(monkeypatch, tmp_path):
+    manager, _ = _make_manager(tmp_path, alert_threshold=2, alert_repeat_interval=0.0)
+    outcomes = iter([False, True, True])
+    calls = []
+
+    async def fake_slack(title, message, status, session=None, **kwargs):
+        calls.append(status)
+        return next(outcomes)
+
+    monkeypatch.setattr(manager, "_send_slack", fake_slack)
+
+    assert await manager.notify("warn 1", "warning", "SSL", "example.com") is False
+    assert await manager.notify("warn 2", "warning", "SSL", "example.com") is True
+    # Third warning is now deduplicated after successful delivery.
+    assert await manager.notify("warn 3", "warning", "SSL", "example.com") is False
+    assert calls == ["warning", "warning"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_teams_message_card_does_not_duplicate_text(monkeypatch, tmp_path):
+    legacy_url = "https://outlook.webhook.office.com/webhookb2/abc/IncomingWebhook/def"
+    manager, _ = _make_manager(
+        tmp_path,
+        alert_threshold=1,
+        slack_webhook_url=None,
+        teams_webhook_url=legacy_url,
+    )
+    posted = {}
+
+    async def fake_post(url, payload, service, headers=None, session=None):
+        posted[service] = payload
+        return True
+
+    monkeypatch.setattr(manager, "_post_with_retries", fake_post)
+
+    raw_msg = "Match failed for *.example.com"
+    assert await manager.notify(raw_msg, "error", "SSL", "*.example.com") is True
+
+    payload = posted["Microsoft Teams"]
+    assert payload["@type"] == "MessageCard"
+    assert "text" not in payload
+    assert len(payload["sections"]) == 1
+    assert payload["sections"][0]["text"] == raw_msg
+    assert any(
+        f["name"] == "Target" and f["value"] == "*.example.com"
+        for f in payload["sections"][0]["facts"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_restart_mid_outage_omits_fabricated_downtime(monkeypatch, tmp_path):
+    persistence = PersistenceManager(
+        logging.getLogger("pingpanda.tests.notifications"),
+        base_dir=str(tmp_path),
+        stats_settings=StatsPersistenceSettings(False, str(tmp_path / "unused.json")),
+    )
+    persistence.write_status_count("Ping_1.1.1.1", 3)
+
+    settings = NotificationSettings(
+        alert_threshold=2,
+        notify_recovery=True,
+        retry_attempts=1,
+        retry_backoff=0,
+        slack_webhook_url="https://hooks.slack.test/example",
+    )
+    manager = NotificationManager(
+        logging.getLogger("pingpanda.tests.notifications"), persistence, settings
+    )
+
+    captured = []
+
+    async def fake_slack(title, message, status, session=None, **kwargs):
+        captured.append((title, status, kwargs))
+        return True
+
+    monkeypatch.setattr(manager, "_send_slack", fake_slack)
+
+    assert await manager.notify("Ping ok", "ok", "Ping", "1.1.1.1") is True
+    assert len(captured) == 1
+    title, status, kwargs = captured[0]
+    assert status == "ok"
+    assert "RECOVERED" in title
+    fields = dict(kwargs["fields"])
+    assert "Downtime" not in fields

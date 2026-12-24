@@ -454,7 +454,7 @@ class SSLCheck(BaseCheck):
                             message, status="ok", check_type="SSL", target=domain,
                         )
                     elif level == "warning":
-                        if app._should_log_result(True):
+                        if app._should_log_result(False):
                             app.logger.warning("SSL check for %s: %s", safe_domain, message)
                         await app.send_notification(
                             message, status="warning", check_type="SSL", target=domain,

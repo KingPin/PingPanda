@@ -62,8 +62,9 @@ def _load_env_file(
         # dotenv_values() parses KEY=value, supports inline # comments,
         # quoted values, and multi-line values.
         for key, value in dotenv_values(path).items():
-            if key in _KNOWN_ENV_KEYS and value is not None:
-                config[key] = value
+            if key in _KNOWN_ENV_KEYS:
+                if value is not None:
+                    config[key] = value
             elif warn_unknown:
                 print(
                     f"[PingPanda] WARNING: ignoring unknown config key '{key}' in {path}",

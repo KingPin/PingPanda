@@ -63,7 +63,8 @@ class NotificationManager:
         }
         now = time.monotonic()
         self._last_alert_time: Dict[str, float] = {k: now for k in self._alerted_keys}
-        self._outage_started_at: Dict[str, float] = {k: now for k in self._alerted_keys}
+        # Do not fabricate an outage start time on restart; recovery omits Downtime when unknown.
+        self._outage_started_at: Dict[str, float] = {}
         self._warned_keys: Set[str] = set()
         self._last_warning_time: Dict[str, float] = {}
         self._hostname = socket.gethostname()
@@ -86,6 +87,14 @@ class NotificationManager:
         started_at = self._outage_started_at.get(status_key) if is_recovery else None
 
         if not bypass_threshold and not self._should_notify(check_type, target, status):
+            return False
+
+        if not (
+            self.settings.slack_webhook_url
+            or self.settings.teams_webhook_url
+            or self.settings.discord_webhook_url
+        ):
+            self.logger.debug("Notification suppressed; no webhook endpoints configured")
             return False
 
         downtime_seconds: Optional[float] = None
@@ -173,10 +182,6 @@ class NotificationManager:
             )
             channels.append("Discord")
 
-        if not tasks:
-            self.logger.debug("Notification suppressed; no webhook endpoints configured")
-            return False
-
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         for idx, result in enumerate(results):
@@ -185,16 +190,23 @@ class NotificationManager:
                     "Notification to %s failed: %r", channels[idx], result
                 )
 
+        if not bypass_threshold and any(result is True for result in results):
+            now = time.monotonic()
+            if status == "error":
+                self._alerted_keys.add(status_key)
+                self._last_alert_time[status_key] = now
+                self._outage_started_at.setdefault(status_key, now)
+            elif status == "warning":
+                self._warned_keys.add(status_key)
+                self._last_warning_time[status_key] = now
+
         return all(result is True for result in results)
 
     def _status_key(self, check_type: str, target: str) -> str:
         return f"{check_type}_{target}"
 
     def _was_alerted(self, status_key: str) -> bool:
-        return status_key in self._alerted_keys or (
-            self.settings.alert_threshold > 0
-            and self._failure_counts.get(status_key, 0) >= self.settings.alert_threshold
-        )
+        return status_key in self._alerted_keys
 
     def _should_notify(self, check_type: str, target: str, status: str) -> bool:
         status_key = self._status_key(check_type, target)
@@ -209,19 +221,15 @@ class NotificationManager:
             if failure_count < max(1, self.settings.alert_threshold):
                 return False
 
-            now = time.monotonic()
             if status_key not in self._alerted_keys:
-                self._alerted_keys.add(status_key)
-                self._last_alert_time[status_key] = now
-                self._outage_started_at[status_key] = now
                 return True
 
+            now = time.monotonic()
             if (
                 self.settings.alert_repeat_interval > 0
                 and (now - self._last_alert_time.get(status_key, 0.0))
                 >= self.settings.alert_repeat_interval
             ):
-                self._last_alert_time[status_key] = now
                 return True
 
             return False
@@ -233,18 +241,15 @@ class NotificationManager:
             self._outage_started_at.pop(status_key, None)
             self.persistence.clear_status(status_key)
 
-            now = time.monotonic()
             if status_key not in self._warned_keys:
-                self._warned_keys.add(status_key)
-                self._last_warning_time[status_key] = now
                 return True
 
+            now = time.monotonic()
             if (
                 self.settings.alert_repeat_interval > 0
                 and (now - self._last_warning_time.get(status_key, 0.0))
                 >= self.settings.alert_repeat_interval
             ):
-                self._last_warning_time[status_key] = now
                 return True
 
             return False
@@ -392,18 +397,12 @@ class NotificationManager:
                 color = "FFA500"
             else:
                 color = "FF0000"
-            text_body = (
-                (detail_message if detail_message is not None else message)
-                if fields
-                else message.replace("*", "")
-            )
             payload = {
                 "@type": "MessageCard",
                 "@context": "http://schema.org/extensions",
                 "themeColor": color,
                 "summary": title,
                 "title": title,
-                "text": text_body,
             }
             if fields:
                 payload["sections"] = [
@@ -412,6 +411,8 @@ class NotificationManager:
                         "text": detail_message if detail_message is not None else message,
                     }
                 ]
+            else:
+                payload["text"] = message.replace("*", "")
 
         return await self._post_with_retries(
             self.settings.teams_webhook_url,

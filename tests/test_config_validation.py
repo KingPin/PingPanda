@@ -257,3 +257,61 @@ def test_status_summary_not_duplicated_and_includes_notifications_and_prometheus
         assert "Notifications: Slack (threshold=2, recovery=on, repeat=600.0s)" in out
         assert "Prometheus metrics: DISABLED" in out
 
+
+@pytest.mark.asyncio
+async def test_prometheus_server_deferred_until_run_without_once(monkeypatch):
+    from unittest.mock import MagicMock
+
+    start_server = MagicMock()
+    fake_exports = {
+        "CollectorRegistry": MagicMock(),
+        "Counter": MagicMock(),
+        "Gauge": MagicMock(),
+        "Summary": MagicMock(),
+        "start_http_server": start_server,
+    }
+    monkeypatch.setattr(PingPanda, "_ensure_prometheus", classmethod(lambda cls: fake_exports))
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        app = PingPanda(
+            {
+                "LOG_TO_FILE": "false",
+                "LOG_DIR": tmpdir,
+                "ENABLE_DNS": "false",
+                "ENABLE_PING": "false",
+                "ENABLE_WEBSITE_CHECK": "false",
+                "ENABLE_SSL_CHECK": "false",
+                "ENABLE_PROMETHEUS": "true",
+                "PROMETHEUS_PORT": "19090",
+                "INTERVAL": "60",
+                "JITTER_SECONDS": "0",
+            }
+        )
+        # __init__ and output_status_summary must not bind the HTTP port.
+        start_server.assert_not_called()
+        app.output_status_summary()
+        start_server.assert_not_called()
+
+        # --once must not bind the HTTP port either.
+        await app.run(once=True)
+        start_server.assert_not_called()
+
+        # Normal run() starts the HTTP server once.
+        class StopCheck:
+            async def run(self):
+                app._stop_event.set()
+
+            async def close(self):
+                pass
+
+        stop_check = StopCheck()
+        app._check_instances = {"stop": stop_check}
+        app._check_jobs = [stop_check.run]
+
+        await app.run(once=False)
+        start_server.assert_called_once_with(
+            19090,
+            addr="127.0.0.1",
+            registry=app.prometheus_registry,
+        )
+

@@ -477,3 +477,39 @@ async def test_check_failures_log_error_with_reason(monkeypatch, caplog):
     assert "network unreachable" in combined
     assert "HTTP Status: 502" in combined
     assert "ssl handshake failed" in combined
+
+
+@pytest.mark.asyncio
+async def test_ssl_warning_respects_failure_and_success_filters(monkeypatch, caplog):
+    monkeypatch.setattr(SSLCheck, "_get_ssl_days_remaining", lambda self, host, port: 15)
+
+    # show_only_failure=True MUST show SSL expiry warnings.
+    app_fail = DummyApp()
+    app_fail.logger.propagate = True
+    app_fail.enable_ssl_check = True
+    app_fail.ssl_check_domains = ["warn.example"]
+    app_fail.ssl_warn_days = 30
+    app_fail.ssl_critical_days = 7
+    app_fail._should_log_result = lambda is_success: not is_success
+
+    with caplog.at_level(logging.WARNING, logger=app_fail.logger.name):
+        check = SSLCheck(CheckDependencies(app=app_fail, stats=None))
+        await check.run()
+        await check.close()
+    assert any("expires in 15 days (WARNING)" in r.getMessage() for r in caplog.records)
+
+    # show_only_success=True MUST suppress SSL expiry warnings.
+    caplog.clear()
+    app_ok = DummyApp()
+    app_ok.logger.propagate = True
+    app_ok.enable_ssl_check = True
+    app_ok.ssl_check_domains = ["warn.example"]
+    app_ok.ssl_warn_days = 30
+    app_ok.ssl_critical_days = 7
+    app_ok._should_log_result = lambda is_success: is_success
+
+    with caplog.at_level(logging.WARNING, logger=app_ok.logger.name):
+        check = SSLCheck(CheckDependencies(app=app_ok, stats=None))
+        await check.run()
+        await check.close()
+    assert not any("expires in 15 days (WARNING)" in r.getMessage() for r in caplog.records)

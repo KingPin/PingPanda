@@ -109,6 +109,19 @@ def test_load_config_warns_on_unknown_keys_in_explicit_config(monkeypatch, tmp_p
     assert "ignoring unknown config key 'INTERVALL'" in captured.err
 
 
+def test_load_config_does_not_warn_on_bare_known_key(monkeypatch, tmp_path, capsys):
+    cfg_file = tmp_path / "bare.conf"
+    cfg_file.write_text("INTERVAL\nUNKNOWN_TYPO\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["pingpanda", "-c", str(cfg_file)])
+
+    config = pingpanda.load_config(pingpanda.parse_args())
+
+    err = capsys.readouterr().err
+    assert "INTERVAL" not in config
+    assert "ignoring unknown config key 'INTERVAL'" not in err
+    assert "ignoring unknown config key 'UNKNOWN_TYPO'" in err
+
+
 def test_load_config_exits_nonzero_when_config_file_missing(monkeypatch, tmp_path, capsys):
     missing = tmp_path / "does-not-exist.conf"
     monkeypatch.setattr(sys, "argv", ["pingpanda", "-c", str(missing)])

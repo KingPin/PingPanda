@@ -86,6 +86,7 @@ class PingPanda:
         self.logger = logging.getLogger("pingpanda")
         self._setup_logging()
         self._load_config()
+        self._prometheus_server_started: bool = False
         self._setup_prometheus()
         self._initialize_components()
         self.logger.info(
@@ -342,7 +343,6 @@ class PingPanda:
         counter = exports["Counter"]
         gauge = exports["Gauge"]
         summary = exports["Summary"]
-        start_server = exports["start_http_server"]
         registry_cls = exports["CollectorRegistry"]
         self.prometheus_registry = registry_cls()
 
@@ -386,11 +386,22 @@ class PingPanda:
             "pingpanda_ssl_errors_total", "Total SSL check errors", ["domain"], registry=self.prometheus_registry
         )
 
-        start_server(
+        self._prometheus_server_started = False
+
+    def _start_prometheus_server(self) -> None:
+        if not self.enable_prometheus or self._prometheus_server_started:
+            return
+
+        exports = self._ensure_prometheus()
+        if not exports:
+            return
+
+        exports["start_http_server"](
             self.prometheus_port,
             addr=self.prometheus_bind_address,
             registry=self.prometheus_registry,
         )
+        self._prometheus_server_started = True
         self.logger.info(
             "Prometheus metrics server started on %s:%s",
             self.prometheus_bind_address,
@@ -680,6 +691,8 @@ class PingPanda:
 
     async def run(self, once: bool = False) -> None:
         self.output_status_summary()
+        if not once:
+            self._start_prometheus_server()
 
         if self.enable_advanced_stats:
             self.logger.info("Advanced statistics tracking: ENABLED")
