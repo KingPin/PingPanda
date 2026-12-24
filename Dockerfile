@@ -9,12 +9,8 @@ LABEL org.opencontainers.image.url="https://github.com/KingPin/PingPanda/pkgs/co
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# Install runtime system dependencies
-RUN apk add --no-cache \
-    bind-tools \
-    iputils \
-    curl \
-    openssl
+# Install runtime system dependencies (curl is used by the Docker healthcheck)
+RUN apk add --no-cache curl
 
 # Create the logs directory
 RUN mkdir -p /logs

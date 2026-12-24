@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
+import sys
 import time
 import random
 import asyncio
@@ -84,6 +86,7 @@ class PingPanda:
         self.logger = logging.getLogger("pingpanda")
         self._setup_logging()
         self._load_config()
+        self._prometheus_server_started: bool = False
         self._setup_prometheus()
         self._initialize_components()
         self.logger.info(
@@ -94,6 +97,8 @@ class PingPanda:
         # Async resources
         self.http_session: Optional[aiohttp.ClientSession] = None
         self.dns_resolver: Optional[aiodns.DNSResolver] = None
+        self._stop_event: Optional[asyncio.Event] = None
+        self._last_stats_save: float = time.monotonic()
 
     @staticmethod
     def _safe_path(base_dir: str, requested: str) -> str:
@@ -107,8 +112,21 @@ class PingPanda:
             )
         return resolved
 
+    @staticmethod
+    def _parse_bool(value: Any, default: bool = False) -> bool:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return bool(default)
+        if isinstance(value, (int, float)):
+            return bool(value)
+        return str(value).strip().lower() in {"true", "1", "yes", "on"}
+
     def _setup_logging(self) -> None:
+        verbose = self._parse_bool(self.config.get("verbose"), False)
         log_level = getattr(logging, str(self.config.get("log_level", "INFO")).upper(), logging.INFO)
+        if verbose and log_level > logging.DEBUG:
+            log_level = logging.DEBUG
         log_dir = os.path.realpath(str(self.config.get("log_dir", "./logs")))
         log_file = os.path.join(log_dir, os.path.basename(str(self.config.get("log_file", "pingpanda.log"))))
         max_log_size = int(self.config.get("max_log_size", 1048576))
@@ -116,14 +134,24 @@ class PingPanda:
 
         self.logger.setLevel(log_level)
 
+        # Clear any handlers left from an earlier PingPanda() instance so
+        # repeated instantiation doesn't duplicate log lines or leak handles.
+        for existing in list(self.logger.handlers):
+            self.logger.removeHandler(existing)
+            try:
+                existing.close()
+            except OSError:
+                pass
+
         formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
 
-        if str(self.config.get("log_to_terminal", "true")).lower() == "true":
-            console_handler = logging.StreamHandler()
+        self.log_to_terminal = self._parse_bool(self.config.get("log_to_terminal"), True)
+        if self.log_to_terminal:
+            console_handler = logging.StreamHandler(sys.stdout)
             console_handler.setFormatter(formatter)
             self.logger.addHandler(console_handler)
 
-        if str(self.config.get("log_to_file", "true")).lower() == "true":
+        if self._parse_bool(self.config.get("log_to_file"), True):
             try:
                 os.makedirs(log_dir, exist_ok=True)
                 file_handler = RotatingFileHandler(log_file, maxBytes=max_log_size, backupCount=log_backup_count)
@@ -138,14 +166,7 @@ class PingPanda:
 
     def _load_config(self) -> None:
         def get_bool(key: str, default: bool = False) -> bool:
-            value = self.config.get(key, default)
-            if isinstance(value, bool):
-                return value
-            if value is None:
-                return bool(default)
-            if isinstance(value, (int, float)):
-                return bool(value)
-            return str(value).strip().lower() in {"true", "1", "yes", "on"}
+            return self._parse_bool(self.config.get(key, default), default)
 
         def get_int(key: str, default: int) -> int:
             value = self.config.get(key, default)
@@ -169,16 +190,24 @@ class PingPanda:
                 return [str(item).strip() for item in raw_value if str(item).strip()]
             return [item.strip() for item in str(raw_value).split(",") if item.strip()]
 
-        self.interval = get_int("interval", 15)
+        self.interval = max(1, get_int("interval", 15))
         self.verbose = get_bool("verbose", False)
-        self.retry_count = get_int("retry_count", 3)
-        self.jitter_seconds = get_float("jitter_seconds", 5.0)
-        self.success_http_codes = [
-            int(code.strip())
-            for code in str(self.config.get("success_http_codes", "200")).split(",")
-            if code.strip()
-        ] or [200]
-        self.alert_threshold = get_int("alert_threshold", 3)
+        self.retry_count = max(1, get_int("retry_count", 3))
+        self.jitter_seconds = max(0.0, get_float("jitter_seconds", 5.0))
+        parsed_codes: List[int] = []
+        for raw_code in str(self.config.get("success_http_codes", "200")).split(","):
+            token = raw_code.strip()
+            if not token:
+                continue
+            try:
+                parsed_codes.append(int(token))
+            except ValueError:
+                self.logger.warning(
+                    "Invalid HTTP status code '%s' in SUCCESS_HTTP_CODES; skipping.",
+                    token,
+                )
+        self.success_http_codes = parsed_codes or [200]
+        self.alert_threshold = max(1, get_int("alert_threshold", 3))
         self.domains = get_list("domains", "google.com")
         self.ping_ips = get_list("ping_ips", "1.1.1.1")
         websites_config = self.config.get("check_website")
@@ -229,6 +258,7 @@ class PingPanda:
         self.discord_avatar_url = self.config.get("discord_avatar_url")
         self.notification_retry_attempts = max(1, get_int("notification_retry_attempts", 3))
         self.notification_retry_backoff = max(0.0, get_float("notification_retry_backoff_seconds", 1.0))
+        self.alert_repeat_interval = max(0.0, get_float("alert_repeat_interval_seconds", 0.0))
 
         self.enable_prometheus = get_bool("enable_prometheus", False)
         self.prometheus_port = get_int("prometheus_port", 9090)
@@ -236,7 +266,7 @@ class PingPanda:
 
         self.enable_adaptive_backoff = get_bool("enable_adaptive_backoff", True)
         self.backoff_min_seconds = max(1.0, get_float("backoff_min_seconds", 10.0))
-        self.backoff_max_seconds = max(self.backoff_min_seconds, get_float("backoff_max_seconds", 300.0))
+        self.backoff_max_seconds = get_float("backoff_max_seconds", 300.0)
         self.circuit_breaker_threshold = max(1, get_int("circuit_breaker_threshold", 5))
         self.circuit_breaker_cooldown = max(10.0, get_float("circuit_breaker_cooldown_seconds", 60.0))
 
@@ -278,6 +308,16 @@ class PingPanda:
             )
             self.stats_log_format = "csv"
 
+        # Validate SSL warning/critical day thresholds
+        if self.ssl_critical_days > self.ssl_warn_days:
+            self.logger.warning(
+                "SSL_CRITICAL_DAYS (%s) is greater than SSL_WARN_DAYS (%s). "
+                "Setting critical threshold to equal warn threshold.",
+                self.ssl_critical_days,
+                self.ssl_warn_days,
+            )
+            self.ssl_critical_days = self.ssl_warn_days
+
         # Validate backoff configuration
         if self.backoff_max_seconds < self.backoff_min_seconds:
             self.logger.warning(
@@ -303,25 +343,65 @@ class PingPanda:
         counter = exports["Counter"]
         gauge = exports["Gauge"]
         summary = exports["Summary"]
-        start_server = exports["start_http_server"]
+        registry_cls = exports["CollectorRegistry"]
+        self.prometheus_registry = registry_cls()
 
-        self.dns_status = gauge("pingpanda_dns_status", "DNS resolution status", ["domain"])
-        self.ping_status = gauge("pingpanda_ping_status", "Ping status", ["target"])
-        self.website_status = gauge("pingpanda_website_status", "Website check status", ["url"])
-        self.ssl_status = gauge("pingpanda_ssl_status", "SSL certificate status", ["domain"])
+        self.dns_status = gauge(
+            "pingpanda_dns_status", "DNS resolution status", ["domain"], registry=self.prometheus_registry
+        )
+        self.ping_status = gauge(
+            "pingpanda_ping_status", "Ping status", ["target"], registry=self.prometheus_registry
+        )
+        self.website_status = gauge(
+            "pingpanda_website_status", "Website check status", ["url"], registry=self.prometheus_registry
+        )
+        self.ssl_status = gauge(
+            "pingpanda_ssl_status", "SSL certificate status", ["domain"], registry=self.prometheus_registry
+        )
 
-        self.dns_response_time = summary("pingpanda_dns_response_seconds", "DNS resolution time", ["domain"])
-        self.ping_response_time = summary("pingpanda_ping_response_seconds", "Ping response time", ["target"])
-        self.website_response_time = summary("pingpanda_website_response_seconds", "Website response time", ["url"])
+        self.dns_response_time = summary(
+            "pingpanda_dns_response_seconds", "DNS resolution time", ["domain"], registry=self.prometheus_registry
+        )
+        self.ping_response_time = summary(
+            "pingpanda_ping_response_seconds", "Ping response time", ["target"], registry=self.prometheus_registry
+        )
+        self.website_response_time = summary(
+            "pingpanda_website_response_seconds", "Website response time", ["url"], registry=self.prometheus_registry
+        )
 
-        self.ssl_days_remaining = gauge("pingpanda_ssl_days_remaining", "Days until SSL certificate expiry", ["domain"])
+        self.ssl_days_remaining = gauge(
+            "pingpanda_ssl_days_remaining", "Days until SSL certificate expiry", ["domain"], registry=self.prometheus_registry
+        )
 
-        self.dns_errors = counter("pingpanda_dns_errors_total", "Total DNS resolution errors", ["domain"])
-        self.ping_errors = counter("pingpanda_ping_errors_total", "Total ping errors", ["target"])
-        self.website_errors = counter("pingpanda_website_errors_total", "Total website check errors", ["url"])
-        self.ssl_errors = counter("pingpanda_ssl_errors_total", "Total SSL check errors", ["domain"])
+        self.dns_errors = counter(
+            "pingpanda_dns_errors_total", "Total DNS resolution errors", ["domain"], registry=self.prometheus_registry
+        )
+        self.ping_errors = counter(
+            "pingpanda_ping_errors_total", "Total ping errors", ["target"], registry=self.prometheus_registry
+        )
+        self.website_errors = counter(
+            "pingpanda_website_errors_total", "Total website check errors", ["url"], registry=self.prometheus_registry
+        )
+        self.ssl_errors = counter(
+            "pingpanda_ssl_errors_total", "Total SSL check errors", ["domain"], registry=self.prometheus_registry
+        )
 
-        start_server(self.prometheus_port, addr=self.prometheus_bind_address)
+        self._prometheus_server_started = False
+
+    def _start_prometheus_server(self) -> None:
+        if not self.enable_prometheus or self._prometheus_server_started:
+            return
+
+        exports = self._ensure_prometheus()
+        if not exports:
+            return
+
+        exports["start_http_server"](
+            self.prometheus_port,
+            addr=self.prometheus_bind_address,
+            registry=self.prometheus_registry,
+        )
+        self._prometheus_server_started = True
         self.logger.info(
             "Prometheus metrics server started on %s:%s",
             self.prometheus_bind_address,
@@ -340,6 +420,7 @@ class PingPanda:
             return None
 
         cls._prometheus_exports = {
+            "CollectorRegistry": getattr(module, "CollectorRegistry"),
             "Counter": getattr(module, "Counter"),
             "Gauge": getattr(module, "Gauge"),
             "Summary": getattr(module, "Summary"),
@@ -353,7 +434,13 @@ class PingPanda:
             file_path=self.stats_persistence_file,
         )
         status_dir_override = self.config.get("status_dir")
-        status_dir = str(status_dir_override) if status_dir_override else None
+        status_dir: Optional[str] = None
+        if status_dir_override:
+            try:
+                status_dir = self._safe_path(self.log_dir, str(status_dir_override))
+            except ValueError as exc:
+                self.logger.warning("Unsafe STATUS_DIR rejected, using default: %s", exc)
+                status_dir = None
         self.persistence = PersistenceManager(
             self.logger,
             base_dir=self.log_dir,
@@ -376,6 +463,7 @@ class PingPanda:
             slack_icon_emoji=self.slack_icon_emoji,
             discord_username=self.discord_username,
             discord_avatar_url=self.discord_avatar_url,
+            alert_repeat_interval=self.alert_repeat_interval,
         )
         self.notifier = NotificationManager(self.logger, self.persistence, notification_settings)
 
@@ -409,6 +497,7 @@ class PingPanda:
             max_backoff_seconds=self.backoff_max_seconds,
             circuit_threshold=self.circuit_breaker_threshold,
             circuit_cooldown_seconds=self.circuit_breaker_cooldown,
+            logger=self.logger,
         )
 
         self._check_deps = CheckDependencies(app=self, stats=self.stats_manager)
@@ -424,14 +513,41 @@ class PingPanda:
             instance.run for instance in self._check_instances.values()
         ]
 
-    async def send_notification(self, message: str, status: str, check_type: str, target: str) -> None:
-        await self.notifier.notify(
+    async def send_notification(
+        self,
+        message: str,
+        status: str,
+        check_type: str,
+        target: str,
+        bypass_threshold: bool = False,
+    ) -> bool:
+        return await self.notifier.notify(
             message,
             status=status,
             check_type=check_type,
             target=target,
             session=self.http_session,
+            bypass_threshold=bypass_threshold,
         )
+
+    async def test_notifications(self) -> bool:
+        if not (
+            self.slack_webhook_url
+            or self.teams_webhook_url
+            or self.discord_webhook_url
+        ):
+            self.logger.warning("No notification webhooks configured; nothing to test.")
+            return False
+
+        async with aiohttp.ClientSession() as session:
+            return await self.notifier.notify(
+                "Test notification from PingPanda",
+                status="ok",
+                check_type="Test",
+                target="webhook",
+                session=session,
+                bypass_threshold=True,
+            )
 
     def _log_filter_notice(self, key: str, message: str, level: int = logging.INFO) -> None:
         if key not in self._filter_log_tracker:
@@ -484,11 +600,22 @@ class PingPanda:
             self.stats_manager.output_summary()
             self.last_summary_time = now
 
+    def _maybe_save_stats(self) -> None:
+        if not self.stats_manager or not self.persist_stats:
+            return
+
+        save_interval = self.summary_interval if self.summary_interval > 0 else 60
+        now = time.monotonic()
+        if (now - self._last_stats_save) >= save_interval:
+            self.stats_manager.save()
+            self._last_stats_save = now
+
     def output_status_summary(self) -> None:
-        # Always print startup information directly so it's visible regardless
-        # of LOG_LEVEL. Use print() for the banner; subsequent details use logger.
-        print("=== PingPanda Status Summary ===", flush=True)
-        print(f"Running with interval: {self.interval}s", flush=True)
+        # Only print directly when INFO logging is suppressed so the banner
+        # is never duplicated on the terminal.
+        if self.log_to_terminal and not self.logger.isEnabledFor(logging.INFO):
+            print("=== PingPanda Status Summary ===", flush=True)
+            print(f"Running with interval: {self.interval}s", flush=True)
         self.logger.info("=== PingPanda Status Summary ===")
         self.logger.info("Running with interval: %s seconds", self.interval)
 
@@ -513,6 +640,39 @@ class PingPanda:
         else:
             self.logger.info("Filtering: Showing ALL results")
 
+        channels: List[str] = []
+        if self.slack_webhook_url:
+            channels.append("Slack")
+        if self.teams_webhook_url:
+            channels.append("Teams")
+        if self.discord_webhook_url:
+            channels.append("Discord")
+
+        if channels:
+            repeat_info = (
+                f", repeat={self.alert_repeat_interval}s"
+                if self.alert_repeat_interval > 0
+                else ""
+            )
+            self.logger.info(
+                "Notifications: %s (threshold=%s, recovery=%s%s)",
+                ", ".join(channels),
+                self.alert_threshold,
+                "on" if self.notify_recovery else "off",
+                repeat_info,
+            )
+        else:
+            self.logger.info("Notifications: none configured")
+
+        if self.enable_prometheus:
+            self.logger.info(
+                "Prometheus metrics: ENABLED (http://%s:%s/metrics)",
+                self.prometheus_bind_address,
+                self.prometheus_port,
+            )
+        else:
+            self.logger.info("Prometheus metrics: DISABLED")
+
         if self.enable_adaptive_backoff:
             self.logger.info(
                 "Adaptive backoff: ENABLED (min: %ss, max: %ss)",
@@ -529,8 +689,10 @@ class PingPanda:
 
         self.logger.info("===============================")
 
-    async def run(self) -> None:
+    async def run(self, once: bool = False) -> None:
         self.output_status_summary()
+        if not once:
+            self._start_prometheus_server()
 
         if self.enable_advanced_stats:
             self.logger.info("Advanced statistics tracking: ENABLED")
@@ -548,10 +710,21 @@ class PingPanda:
         # Initialize async resources
         self.http_session = aiohttp.ClientSession()
         self.dns_resolver = aiodns.DNSResolver()
+        self._stop_event = asyncio.Event()
+        self._last_stats_save = time.monotonic()
+
+        loop = asyncio.get_running_loop()
+        registered_signals: List[signal.Signals] = []
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, self._stop_event.set)
+                registered_signals.append(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
 
         try:
-            while True:
-                loop_start = time.time()
+            while not self._stop_event.is_set():
+                loop_start = time.monotonic()
                 self._filter_log_tracker.clear()
 
                 if self._check_jobs:
@@ -564,30 +737,43 @@ class PingPanda:
                             self.logger.error("Check job raised an unexpected exception: %r", result)
 
                 self._maybe_output_summary()
+                self._maybe_save_stats()
 
-                elapsed = time.time() - loop_start
+                if once or self._stop_event.is_set():
+                    break
+
+                elapsed = time.monotonic() - loop_start
                 remaining = max(0.0, self.interval - elapsed)
-                
+
                 # Add symmetric jitter (±jitter_seconds/2) so the effective
                 # interval is centred on the configured value, not always longer.
                 jitter = random.uniform(-self.jitter_seconds / 2, self.jitter_seconds / 2)
                 sleep_time = max(0.0, remaining + jitter)
-                
+
                 if self.verbose:
                     self.logger.debug("Sleeping for %.2fs (interval: %ss, jitter: %.2fs)", sleep_time, self.interval, jitter)
-                
-                await asyncio.sleep(sleep_time)
+
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_time)
+                except asyncio.TimeoutError:
+                    pass
         except asyncio.CancelledError:
             self.logger.info("Main loop cancelled")
             raise
         except KeyboardInterrupt:
             self.logger.info("Shutting down gracefully...")
         finally:
+            for sig in registered_signals:
+                try:
+                    loop.remove_signal_handler(sig)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
             await self._cleanup()
 
     async def _cleanup(self) -> None:
         self.logger.info("PingPanda shutting down...")
-        print("\nPingPanda shutting down...", flush=True)
+        if self.log_to_terminal and not self.logger.isEnabledFor(logging.INFO):
+            print("\nPingPanda shutting down...", flush=True)
 
         if self.http_session:
             await self.http_session.close()

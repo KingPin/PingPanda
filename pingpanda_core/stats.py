@@ -15,6 +15,24 @@ from typing import Any, Dict, Optional
 from .persistence import PersistenceManager
 
 
+def format_duration(seconds: float) -> str:
+    """Format a duration in seconds as a human-readable string."""
+    seconds = max(0.0, float(seconds))
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    if seconds < 3600:
+        minutes, rem = divmod(int(seconds), 60)
+        return f"{minutes}m {rem}s"
+    if seconds < 86400:
+        hours, rem = divmod(int(seconds), 3600)
+        minutes, secs = divmod(rem, 60)
+        return f"{hours}h {minutes}m {secs}s"
+    days, rem = divmod(int(seconds), 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    return f"{days}d {hours}h {minutes}m"
+
+
 class TargetStats:
     """Track uptime/downtime statistics for a single monitored target.
 
@@ -41,12 +59,17 @@ class TargetStats:
         """Legacy alias — returns the raw target portion of the key."""
         return self.key.split(":", 1)[-1] if ":" in self.key else self.key
 
-    def update_status(self, new_status: str, timestamp: Optional[datetime] = None) -> bool:
+    def update_status(
+        self,
+        new_status: str,
+        timestamp: Optional[datetime] = None,
+        max_change_history: int = 100,
+    ) -> bool:
         """Update the status and calculate uptime/downtime."""
         if timestamp is None:
             timestamp = datetime.now()
 
-        time_delta = (timestamp - self.last_check_time).total_seconds()
+        time_delta = max(0.0, (timestamp - self.last_check_time).total_seconds())
 
         if self.current_status == "up":
             self.total_uptime += time_delta
@@ -61,7 +84,7 @@ class TargetStats:
             if self.current_status == "down" and new_status == "up":
                 if self.downtime_periods and "end" not in self.downtime_periods[-1]:
                     self.downtime_periods[-1]["end"] = timestamp
-            elif self.current_status == "up" and new_status == "down":
+            elif new_status == "down":
                 self.downtime_events += 1
                 self.downtime_periods.append({"start": timestamp})
                 # Keep only the 100 most recent outage periods to bound memory.
@@ -69,7 +92,7 @@ class TargetStats:
 
             self.last_status_change = timestamp
             self.status_change_times.append(timestamp)
-            self.status_change_times = self.status_change_times[-20:]
+            self.status_change_times = self.status_change_times[-max_change_history:]
             self.current_status = new_status
             self._status_start_time = timestamp
 
@@ -98,6 +121,9 @@ class TargetStats:
             "total_downtime": self.total_downtime,
             "downtime_events": self.downtime_events,
             "last_status_change": self.last_status_change.isoformat(),
+            "last_check_time": self.last_check_time.isoformat(),
+            "status_start_time": self._status_start_time.isoformat(),
+            "status_change_times": [t.isoformat() for t in self.status_change_times],
             "downtime_periods": [
                 {
                     "start": period["start"].isoformat(),
@@ -119,6 +145,19 @@ class TargetStats:
         stats.total_downtime = data["total_downtime"]
         stats.downtime_events = data["downtime_events"]
         stats.last_status_change = datetime.fromisoformat(data["last_status_change"])
+        stats.last_check_time = (
+            datetime.fromisoformat(data["last_check_time"])
+            if data.get("last_check_time")
+            else stats.last_status_change
+        )
+        stats._status_start_time = (
+            datetime.fromisoformat(data["status_start_time"])
+            if data.get("status_start_time")
+            else stats.last_status_change
+        )
+        stats.status_change_times = [
+            datetime.fromisoformat(ts) for ts in data.get("status_change_times", [])
+        ]
         stats.is_flapping = data.get("is_flapping", False)
 
         stats.downtime_periods = []
@@ -331,10 +370,11 @@ class StatsManager:
 
         stats = self.target_stats[key]
         new_status = "up" if success else "down"
-        status_changed = stats.update_status(new_status)
+        max_history = max(100, self.settings.flap_threshold * 2)
+        status_changed = stats.update_status(new_status, max_change_history=max_history)
 
         flapping_changed = False
-        if status_changed and self.settings.flap_threshold > 0:
+        if (status_changed or stats.is_flapping) and self.settings.flap_threshold > 0:
             was_flapping = stats.is_flapping
             stats.check_flapping(self.settings.flap_threshold, self.settings.flap_window_seconds)
             flapping_changed = stats.is_flapping != was_flapping
@@ -391,8 +431,8 @@ class StatsManager:
             overall_stats['ips_up'], overall_stats['total_ips'],
         )
         self.logger.info("Overall Availability: %.2f%%", overall_stats['overall_availability'])
-        self.logger.info("Total Uptime: %.1fs", overall_stats['total_uptime'])
-        self.logger.info("Total Downtime: %.1fs", overall_stats['total_downtime'])
+        self.logger.info("Total Uptime: %s", format_duration(overall_stats['total_uptime']))
+        self.logger.info("Total Downtime: %s", format_duration(overall_stats['total_downtime']))
         self.logger.info("Total Downtime Events: %s", overall_stats['total_downtime_events'])
         if overall_stats['total_flapping_ips'] > 0:
             self.logger.warning("Flapping targets: %s", overall_stats['total_flapping_ips'])
@@ -419,13 +459,13 @@ class StatsManager:
                     status_str, target_label, stats.current_status.upper(), flap_indicator,
                 )
                 self.logger.info(
-                    "    Availability: %.2f%% | In current state: %.1fs",
-                    availability, current_duration,
+                    "    Availability: %.2f%% | In current state: %s",
+                    availability, format_duration(current_duration),
                 )
                 self.logger.info(
-                    "    Uptime: %.1fs | Downtime: %.1fs | Events: %s | Last change: %s",
-                    stats.total_uptime, stats.total_downtime,
-                    stats.downtime_events, stats.last_status_change.strftime('%H:%M:%S'),
+                    "    Uptime: %s | Downtime: %s | Events: %s | Last change: %s",
+                    format_duration(stats.total_uptime), format_duration(stats.total_downtime),
+                    stats.downtime_events, stats.last_status_change.strftime('%Y-%m-%d %H:%M:%S'),
                 )
 
                 if stats.downtime_periods:
@@ -434,15 +474,15 @@ class StatsManager:
                         "    Recent outages: %s (showing last 3)", len(recent_outages)
                     )
                     for i, period in enumerate(recent_outages):
-                        start = period["start"].strftime('%H:%M:%S')
-                        end = period["end"].strftime('%H:%M:%S') if "end" in period else "ongoing"
+                        start = period["start"].strftime('%Y-%m-%d %H:%M:%S')
+                        end = period["end"].strftime('%Y-%m-%d %H:%M:%S') if "end" in period else "ongoing"
                         duration = (
                             (period["end"] - period["start"]).total_seconds()
                             if "end" in period
                             else current_duration
                         )
                         self.logger.info(
-                            "      %s. %s - %s (%.1fs)", i + 1, start, end, duration
+                            "      %s. %s - %s (%s)", i + 1, start, end, format_duration(duration)
                         )
 
         self.logger.info("==========================================")

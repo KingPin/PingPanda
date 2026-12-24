@@ -7,6 +7,8 @@ on:
       - 'pingpanda.py'
       - 'requirements.txt'
       - 'pingpanda_core/**'
+      - 'tests/**'
+      - 'pytest.ini'
       - '.github/workflows/docker-image.yml'
   pull_request:
     paths:
@@ -14,6 +16,8 @@ on:
       - 'pingpanda.py'
       - 'requirements.txt'
       - 'pingpanda_core/**'
+      - 'tests/**'
+      - 'pytest.ini'
       - '.github/workflows/docker-image.yml'
   release:
     types: [published]
@@ -30,7 +34,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.11'
+          python-version: '3.13'
           cache: 'pip'
 
       - name: Install dependencies

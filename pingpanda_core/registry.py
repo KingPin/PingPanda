@@ -35,6 +35,8 @@ if TYPE_CHECKING:
     from .app import PingPanda
     from .stats import StatsManager
 
+from .stats import format_duration
+
 
 # ---------------------------------------------------------------------------
 # Registry
@@ -120,7 +122,7 @@ class BaseCheck(ABC):
 
         ctx = self.ctx
         if not (ctx.show_only_success or ctx.show_only_failure):
-            ctx.logger.info("Starting %s checks...", self.check_name)
+            ctx.logger.debug("Starting %s checks...", self.check_name)
 
         tasks = [self._check_single(t) for t in self.targets if t]
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -154,6 +156,7 @@ class BaseCheck(ABC):
                 status="error",
                 check_type="Flapping",
                 target=target,
+                bypass_threshold=True,
             )
         elif result.flapping_changed and not result.is_flapping:
             await self.ctx.send_notification(
@@ -161,13 +164,24 @@ class BaseCheck(ABC):
                 status="ok",
                 check_type="Flapping",
                 target=target,
+                bypass_threshold=True,
             )
         elif result.status_changed and success and not result.is_flapping:
             ts = self.stats.target_stats.get(key)
-            downtime = ts.total_downtime if ts else 0.0
+            downtime = 0.0
+            if ts:
+                if (
+                    ts.downtime_periods
+                    and "start" in ts.downtime_periods[-1]
+                    and "end" in ts.downtime_periods[-1]
+                ):
+                    last_period = ts.downtime_periods[-1]
+                    downtime = (last_period["end"] - last_period["start"]).total_seconds()
+                else:
+                    downtime = ts.total_downtime
             self.ctx.logger.info(
-                "%s %s recovered (was down for %.1fs)",
-                self.check_name, target, downtime,
+                "%s %s recovered (was down for %s)",
+                self.check_name, target, format_duration(downtime),
             )
 
     async def close(self) -> None:
